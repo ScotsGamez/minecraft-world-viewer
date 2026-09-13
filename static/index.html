@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Minecraft Local World Viewer</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="cube"></div>
+      <div>
+        <h1>Minecraft World Viewer</h1>
+        <p>Local Java save renderer</p>
+      </div>
+    </div>
+    <div class="controls">
+      <input id="worldPath" spellcheck="false" placeholder="Paste save folder, Xaero map folder, map image, or .zip path" />
+      <select id="recentWorlds" title="Recently opened worlds">
+        <option value="">Recent</option>
+      </select>
+      <button id="openBtn">Open</button>
+      <select id="dimension">
+        <option value="overworld">Overworld</option>
+        <option value="nether">Nether</option>
+        <option value="end">End</option>
+      </select>
+      <button id="fitBtn">Fit</button>
+    </div>
+  </header>
+
+  <aside class="panel">
+    <label>Zoom / scale</label>
+    <input id="zoom" type="range" min="0.08" max="4" step="0.02" value="1" />
+    <div class="row"><span>Scale</span><strong id="zoomLabel">100%</strong></div>
+
+    <button id="optionsBtn" class="secondary options-toggle" aria-expanded="false" aria-controls="optionsSection">Options</button>
+    <section id="optionsSection" class="options-section" hidden>
+      <label>Tile render size</label>
+      <select id="tileScale">
+        <option value="256">Compact 256px</option>
+        <option value="512" selected>Native 512px</option>
+        <option value="1024">Large 1024px</option>
+        <option value="2048">Huge 2048px</option>
+      </select>
+
+      <label>Grid overlay</label>
+      <select id="gridMode">
+        <option value="off" selected>Off</option>
+        <option value="region">Regions</option>
+        <option value="chunk">Chunks</option>
+      </select>
+
+      <label class="checkline">
+        <input id="chunkCacheOverlay" type="checkbox" />
+        <span>Chunk cache overlay</span>
+      </label>
+      <div class="legend" aria-hidden="true">
+        <span><i class="swatch cached"></i>Cached</span>
+        <span><i class="swatch new"></i>New</span>
+      </div>
+
+      <label>Overlay opacity</label>
+      <input id="overlayOpacity" type="range" min="0.05" max="0.75" step="0.05" value="0.30" />
+      <div class="row"><span>Opacity</span><strong id="overlayOpacityLabel">30%</strong></div>
+
+      <label>Overlay mode</label>
+      <select id="overlayMode">
+        <option value="both" selected>Cached + New</option>
+        <option value="cached">Cached only</option>
+        <option value="new">New only</option>
+      </select>
+
+      <label class="checkline">
+        <input id="overlayAutoRefresh" type="checkbox" checked />
+        <span>Auto-refresh overlay</span>
+      </label>
+      <label>Refresh interval</label>
+      <select id="overlayRefreshInterval">
+        <option value="1000">Every 1 second</option>
+        <option value="1500" selected>Every 1.5 seconds</option>
+        <option value="3000">Every 3 seconds</option>
+        <option value="5000">Every 5 seconds</option>
+      </select>
+
+      <button id="xaeroOptionsBtn" class="secondary options-toggle nested-toggle" aria-expanded="false" aria-controls="xaeroOptionsSection">XAREOS</button>
+      <section id="xaeroOptionsSection" class="nested-options" hidden>
+        <label class="checkline">
+          <input id="xaeroOriginalLayer" type="checkbox" checked />
+          <span>Original rendered cache</span>
+        </label>
+        <label class="checkline">
+          <input id="xaeroRecoveredLayer" type="checkbox" checked />
+          <span>Recovered region data</span>
+        </label>
+        <label class="checkline">
+          <input id="xaeroProgressiveLoad" type="checkbox" checked />
+          <span>Load original first</span>
+        </label>
+        <label class="checkline">
+          <input id="xaeroContextShade" type="checkbox" checked />
+          <span>Surrounding shade</span>
+        </label>
+      </section>
+
+      <button id="clearCacheBtn" class="secondary">Clear cache</button>
+      <label>Export quality</label>
+      <select id="exportQuality">
+        <option value="1">Native 1x</option>
+        <option value="2" selected>Sharp 2x</option>
+        <option value="4">Ultra 4x</option>
+      </select>
+      <button id="exportPngBtn" class="secondary">Export PNG</button>
+      <button id="restartAppBtn" class="secondary danger">Restart app</button>
+    </section>
+
+    <div class="stats" id="stats">No world loaded.</div>
+    <div class="hint">
+      Drag to pan. Wheel to zoom. Open a save folder or imported map data.
+    </div>
+  </aside>
+
+  <main id="viewport" class="viewport">
+    <canvas id="gridCanvas" class="grid"></canvas>
+    <div id="world" class="world"></div>
+    <div id="empty" class="empty">Open a Minecraft Java save folder to begin.</div>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
