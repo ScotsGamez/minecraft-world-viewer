@@ -16,11 +16,12 @@
       </div>
     </div>
     <div class="controls">
-      <input id="worldPath" spellcheck="false" placeholder="Paste save folder, Xaero map folder, map image, or .zip path" />
+      <input id="worldPath" spellcheck="false" placeholder="Paste save folder, Xaero folder (or multiple paths separated by ;)" />
       <select id="recentWorlds" title="Recently opened worlds">
         <option value="">Recent</option>
       </select>
       <button id="openBtn">Open</button>
+      <button id="combineBtn" class="accent-btn" title="Combine multiple Xaero maps or worlds">Combine</button>
       <select id="dimension">
         <option value="overworld">Overworld</option>
         <option value="nether">Nether</option>
@@ -84,7 +85,7 @@
         <option value="5000">Every 5 seconds</option>
       </select>
 
-      <button id="xaeroOptionsBtn" class="secondary options-toggle nested-toggle" aria-expanded="false" aria-controls="xaeroOptionsSection">XAREOS</button>
+      <button id="xaeroOptionsBtn" class="secondary options-toggle nested-toggle" aria-expanded="false" aria-controls="xaeroOptionsSection">XAERO MAPS & LAYERS</button>
       <section id="xaeroOptionsSection" class="nested-options" hidden>
         <label class="checkline">
           <input id="xaeroOriginalLayer" type="checkbox" checked />
@@ -102,6 +103,12 @@
           <input id="xaeroContextShade" type="checkbox" checked />
           <span>Surrounding shade</span>
         </label>
+
+        <div id="xaeroSourcesWrapper" class="sources-wrapper" hidden>
+          <label class="section-title">Active Map Sources</label>
+          <div id="xaeroSourcesList" class="sources-list"></div>
+          <button id="exportMergedXaeroBtn" class="secondary accent">Export Merged Xaero (.zip)</button>
+        </div>
       </section>
 
       <button id="clearCacheBtn" class="secondary">Clear cache</button>
@@ -111,20 +118,46 @@
         <option value="2" selected>Sharp 2x</option>
         <option value="4">Ultra 4x</option>
       </select>
-      <button id="exportPngBtn" class="secondary">Export PNG</button>
+      <button id="exportPngBtn" class="secondary">Export Combined PNG</button>
       <button id="restartAppBtn" class="secondary danger">Restart app</button>
     </section>
 
     <div class="stats" id="stats">No world loaded.</div>
     <div class="hint">
-      Drag to pan. Wheel to zoom. Open a save folder or imported map data.
+      Drag to pan. Wheel to zoom. Open a save folder, Xaero folder, or combine multiple maps.
     </div>
   </aside>
+
+  <div id="combineModal" class="modal-backdrop" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h2>Combine Xaero World Maps</h2>
+        <button id="closeCombineModalBtn" class="close-btn" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          Combine multiple Xaero map folders, multi-worlds, or server exports into one unified map view. 
+          Enter folder paths below (one per line or separated by <code>;</code>).
+        </p>
+        <label for="combinePathsInput">Map Folder / File Paths</label>
+        <textarea id="combinePathsInput" rows="5" spellcheck="false" placeholder="Example:
+/path/to/xaero/world-map/Multiplayer_server1.xyz
+/path/to/xaero/world-map/Multiplayer_server2.xyz"></textarea>
+        <div class="modal-hint">
+          Tip: You can also select the root <code>xaero/world-map</code> folder to automatically discover and merge all server sessions and multi-worlds.
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="cancelCombineBtn" class="secondary-btn">Cancel</button>
+        <button id="executeCombineBtn" class="primary-btn">Combine & View</button>
+      </div>
+    </div>
+  </div>
 
   <main id="viewport" class="viewport">
     <canvas id="gridCanvas" class="grid"></canvas>
     <div id="world" class="world"></div>
-    <div id="empty" class="empty">Open a Minecraft Java save folder to begin.</div>
+    <div id="empty" class="empty">Open a Minecraft Java save folder or Xaero map to begin.</div>
   </main>
 
   <script src="app.js"></script>

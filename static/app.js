@@ -23,6 +23,15 @@ const xaeroOriginalLayerEl = document.getElementById('xaeroOriginalLayer');
 const xaeroRecoveredLayerEl = document.getElementById('xaeroRecoveredLayer');
 const xaeroProgressiveLoadEl = document.getElementById('xaeroProgressiveLoad');
 const xaeroContextShadeEl = document.getElementById('xaeroContextShade');
+const xaeroSourcesWrapper = document.getElementById('xaeroSourcesWrapper');
+const xaeroSourcesList = document.getElementById('xaeroSourcesList');
+const exportMergedXaeroBtn = document.getElementById('exportMergedXaeroBtn');
+const combineBtn = document.getElementById('combineBtn');
+const combineModal = document.getElementById('combineModal');
+const closeCombineModalBtn = document.getElementById('closeCombineModalBtn');
+const cancelCombineBtn = document.getElementById('cancelCombineBtn');
+const executeCombineBtn = document.getElementById('executeCombineBtn');
+const combinePathsInput = document.getElementById('combinePathsInput');
 const fitBtn = document.getElementById('fitBtn');
 const statsEl = document.getElementById('stats');
 const zoomLabel = document.getElementById('zoomLabel');
@@ -540,9 +549,82 @@ function fitWorld() {
   updateTransform();
 }
 
+function updateDimensionDropdown(dims) {
+  if (!dims) return;
+  const current = dimensionEl.value || 'overworld';
+  dimensionEl.innerHTML = '';
+  const dimLabels = {
+    overworld: 'Overworld',
+    nether: 'Nether',
+    end: 'The End',
+  };
+  for (const [key, count] of Object.entries(dims)) {
+    const opt = document.createElement('option');
+    opt.value = key;
+    const label = dimLabels[key] || (key.charAt(0).toUpperCase() + key.slice(1));
+    opt.textContent = `${label} (${count.toLocaleString()})`;
+    if (key === current) opt.selected = true;
+    dimensionEl.appendChild(opt);
+  }
+  if (!dimensionEl.value && dimensionEl.options.length) {
+    dimensionEl.selectedIndex = 0;
+  }
+}
+
+function renderXaeroSources(sources) {
+  if (!xaeroSourcesWrapper || !xaeroSourcesList) return;
+  if (!sources || !sources.length || !isXaeroWorld()) {
+    xaeroSourcesWrapper.hidden = true;
+    xaeroSourcesList.innerHTML = '';
+    return;
+  }
+  xaeroSourcesWrapper.hidden = false;
+  xaeroSourcesList.innerHTML = '';
+  for (const src of sources) {
+    const item = document.createElement('div');
+    item.className = 'source-item';
+
+    const label = document.createElement('label');
+    label.className = 'checkline source-label';
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = src.enabled !== false;
+    cb.dataset.id = src.id;
+
+    cb.addEventListener('change', async () => {
+      try {
+        const res = await api(`/api/xaero/toggle-source?id=${encodeURIComponent(src.id)}&enabled=${cb.checked ? '1' : '0'}`);
+        if (res.dimensions) {
+          updateDimensionDropdown(res.dimensions);
+        }
+        reloadVisibleTiles();
+        await loadDimension();
+      } catch (e) {
+        setStatus(`<span class="err">${e.message}</span>`);
+      }
+    });
+
+    const textSpan = document.createElement('span');
+    textSpan.className = 'source-name';
+    textSpan.textContent = src.name;
+    textSpan.title = src.path;
+
+    const badge = document.createElement('span');
+    badge.className = 'source-badge';
+    badge.textContent = `${src.regionCount} regions`;
+
+    label.appendChild(cb);
+    label.appendChild(textSpan);
+    label.appendChild(badge);
+    item.appendChild(label);
+    xaeroSourcesList.appendChild(item);
+  }
+}
+
 async function loadDimension() {
   if (!state.world) return;
-  state.dimension = dimensionEl.value;
+  state.dimension = dimensionEl.value || 'overworld';
   emptyEl.textContent = 'Scanning regions...';
   emptyEl.style.display = 'block';
   state.chunkCacheRegions = [];
@@ -568,7 +650,9 @@ async function loadDimension() {
   api(`/api/prefetch?dimension=${encodeURIComponent(state.dimension)}`).catch(() => {});
   loadChunkCacheOverlay().catch(() => {});
   if (state.world.type === 'xaero') {
-    setStatus(`<strong>${state.world.name}</strong><br>Xaero/imported map<br>${state.regions.length.toLocaleString()} image tile(s)`);
+    const srcCount = state.world.sources ? state.world.sources.length : 1;
+    const srcLabel = srcCount > 1 ? `${srcCount} map sources combined` : 'Single source';
+    setStatus(`<strong>${state.world.name}</strong><br>${srcLabel}<br>${state.regions.length.toLocaleString()} combined region tile(s) in ${state.dimension}`);
     return;
   }
   const chunksEstimate = state.regions.length * 1024;
@@ -638,6 +722,33 @@ async function exportPng() {
   }
 }
 
+async function exportMergedXaero() {
+  if (!isXaeroWorld()) return;
+  const oldText = exportMergedXaeroBtn.textContent;
+  exportMergedXaeroBtn.disabled = true;
+  exportMergedXaeroBtn.textContent = 'Exporting ZIP...';
+  setStatus(`<strong>${state.world.name}</strong><br>Generating merged Xaero world map zip archive...`);
+  try {
+    const response = await fetch('/api/xaero/export-merged');
+    if (!response.ok) throw new Error(await response.text() || response.statusText);
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filenameFromDisposition(response.headers.get('content-disposition')) || 'combined-xaero-world-map.zip';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setStatus(`<strong>${state.world.name}</strong><br>Exported unified Xaero map zip to your downloads.`);
+  } catch (e) {
+    setStatus(`<span class="err">${e.message}</span>`);
+  } finally {
+    exportMergedXaeroBtn.disabled = false;
+    exportMergedXaeroBtn.textContent = oldText;
+  }
+}
+
 async function restartApp() {
   if (!window.confirm('Restart the app? This will close this viewer and launch run_windows.bat again.')) return;
   const oldText = restartAppBtn.textContent;
@@ -657,19 +768,34 @@ async function restartApp() {
   }
 }
 
+function openCombineModal() {
+  if (!combineModal) return;
+  combineModal.hidden = false;
+  if (combinePathsInput) {
+    if (state.world && state.world.path) {
+      combinePathsInput.value = state.world.path.split('; ').join('\n');
+    }
+  }
+}
+
+function closeCombineModal() {
+  if (combineModal) combineModal.hidden = true;
+}
+
 async function openWorld(path) {
-  emptyEl.textContent = 'Opening world...';
+  if (!path || !path.trim()) return;
+  emptyEl.textContent = 'Opening & scanning sources...';
   emptyEl.style.display = 'block';
-  const data = await api(`/api/open?path=${encodeURIComponent(path)}`);
+  const data = await api(`/api/open?path=${encodeURIComponent(path.trim())}`);
   state.world = data.world;
   worldPath.value = state.world.path;
   saveRecentWorld(state.world.path);
+  updateDimensionDropdown(state.world.dimensions);
   if (state.world.type === 'xaero') {
-    setStatus(`<strong>${state.world.name}</strong><br>Xaero/imported map source`);
+    renderXaeroSources(state.world.sources);
     dimensionEl.value = 'overworld';
   } else {
-    const dims = state.world.dimensions;
-    setStatus(`<strong>${state.world.name}</strong><br>Overworld: ${dims.overworld}<br>Nether: ${dims.nether}<br>End: ${dims.end}`);
+    renderXaeroSources(null);
   }
   await loadDimension();
 }
@@ -686,6 +812,24 @@ recentWorlds.addEventListener('change', async () => {
   catch (e) { emptyEl.style.display = 'block'; emptyEl.textContent = e.message; setStatus(`<span class="err">${e.message}</span>`); }
   finally { recentWorlds.value = ''; }
 });
+if (combineBtn) combineBtn.addEventListener('click', openCombineModal);
+if (closeCombineModalBtn) closeCombineModalBtn.addEventListener('click', closeCombineModal);
+if (cancelCombineBtn) cancelCombineBtn.addEventListener('click', closeCombineModal);
+if (executeCombineBtn) {
+  executeCombineBtn.addEventListener('click', async () => {
+    const raw = combinePathsInput ? combinePathsInput.value.trim() : '';
+    if (!raw) return;
+    closeCombineModal();
+    try {
+      await openWorld(raw);
+    } catch (e) {
+      emptyEl.style.display = 'block';
+      emptyEl.textContent = e.message;
+      setStatus(`<span class="err">${e.message}</span>`);
+    }
+  });
+}
+if (exportMergedXaeroBtn) exportMergedXaeroBtn.addEventListener('click', exportMergedXaero);
 dimensionEl.addEventListener('change', () => loadDimension().catch(e => setStatus(e.message)));
 tileScaleEl.addEventListener('change', () => {
   state.tileDisplay = Number(tileScaleEl.value);
@@ -796,6 +940,10 @@ window.addEventListener('resize', updateTransform);
     if (data.world) {
       state.world = data.world;
       worldPath.value = data.world.path;
+      updateDimensionDropdown(data.world.dimensions);
+      if (data.world.type === 'xaero') {
+        renderXaeroSources(data.world.sources);
+      }
       await loadDimension();
     }
   } catch (e) {
@@ -803,3 +951,4 @@ window.addEventListener('resize', updateTransform);
   }
   updateTransform();
 })();
+

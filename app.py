@@ -43,12 +43,16 @@ except Exception as exc:
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 CACHE_ROOT = APP_DIR / ".tile_cache"
-CACHE_VERSION = "v8"
+CACHE_VERSION = "v9"
 
 WORLD_PATH: Optional[Path] = None
 WORLD_SOURCE = "world"
 XAERO_PATH: Optional[Path] = None
+XAERO_PATHS: List[Path] = []
 XAERO_TILES: List[Dict[str, Any]] = []
+XAERO_TILES_MAP: Dict[Tuple[str, int, int], List[Dict[str, Any]]] = {}
+XAERO_SOURCES: List[Dict[str, Any]] = []
+XAERO_ENABLED_SOURCES: set[str] = set()
 WORLD_LOCK = threading.RLock()
 TILE_LOCKS: Dict[str, threading.Lock] = {}
 TILE_LOCKS_LOCK = threading.Lock()
@@ -70,7 +74,7 @@ SKIP_TOP_BLOCKS = AIR_BLOCKS | {
 }
 
 COLOR_RULES: List[Tuple[str, Tuple[int, int, int]]] = [
-    ("grass_block", (93, 148, 68)), ("podzol", (93, 66, 36)), ("mycelium", (111, 99, 113)),
+    ("grass_block", (93, 148, 68)), ("short_grass", (93, 148, 68)), ("grass", (93, 148, 68)), ("podzol", (93, 66, 36)), ("mycelium", (111, 99, 113)),
     ("dirt_path", (148, 121, 72)), ("farmland", (94, 58, 33)), ("dirt", (120, 85, 58)),
     ("coarse_dirt", (111, 78, 55)), ("rooted_dirt", (117, 84, 59)), ("mud", (64, 58, 61)),
     ("stone", (124, 124, 124)), ("cobblestone", (105, 105, 105)), ("andesite", (136, 136, 136)),
@@ -181,7 +185,7 @@ def biome_tinted_color(block_name: str, base: Tuple[int, int, int], biome: str) 
     if "water" in n:
         tint = biome_match_color(biome, BIOME_WATER_COLORS, base)
         return blend_color(base, tint, 0.42)
-    if "grass_block" in n or n in {"grass", "fern", "tall_grass", "large_fern", "vine"}:
+    if "grass_block" in n or n in {"grass", "short_grass", "fern", "tall_grass", "large_fern", "vine"}:
         tint = biome_match_color(biome, BIOME_GRASS_COLORS, (145, 189, 89))
         return blend_color(base, tint, 0.48)
     if "leaves" in n:
@@ -289,24 +293,66 @@ def decompress_chunk(raw: bytes) -> Optional[Dict[str, Any]]:
         return None
 
 
-def get_region_file(world: Path, dimension: str, rx: int, rz: int) -> Path:
+def resolve_world_root(path: Path) -> Path:
+    p = path.resolve()
+    curr = p
+    for _ in range(5):
+        if (curr / "level.dat").exists():
+            return curr
+        if curr.parent == curr:
+            break
+        curr = curr.parent
+    return p
+
+
+def get_dimension_region_dir(world: Path, dimension: str) -> Path:
+    candidates: List[Path] = []
     if dimension == "nether":
-        base = world / "DIM-1" / "region"
+        candidates = [
+            world / "DIM-1" / "region",
+            world / "dimensions" / "minecraft" / "the_nether" / "region",
+            world / "dimensions" / "minecraft" / "nether" / "region",
+            world / "dimensions" / "the_nether" / "region",
+            world / "dimensions" / "nether" / "region",
+        ]
     elif dimension == "end":
-        base = world / "DIM1" / "region"
-    else:
-        base = world / "region"
+        candidates = [
+            world / "DIM1" / "region",
+            world / "dimensions" / "minecraft" / "the_end" / "region",
+            world / "dimensions" / "minecraft" / "end" / "region",
+            world / "dimensions" / "the_end" / "region",
+            world / "dimensions" / "end" / "region",
+        ]
+    else:  # overworld
+        candidates = [
+            world / "region",
+            world / "dimensions" / "minecraft" / "overworld" / "region",
+            world / "dimensions" / "overworld" / "region",
+        ]
+        if world.name == "overworld" and (world / "region").exists():
+            candidates.insert(0, world / "region")
+        elif world.name == "region" and any(world.glob("*.mca")):
+            candidates.insert(0, world)
+
+    for c in candidates:
+        if c.exists() and c.is_dir():
+            return c
+
+    if dimension == "nether":
+        return world / "DIM-1" / "region"
+    elif dimension == "end":
+        return world / "DIM1" / "region"
+    return world / "region"
+
+
+def get_region_file(world: Path, dimension: str, rx: int, rz: int) -> Path:
+    base = get_dimension_region_dir(world, dimension)
     return base / f"r.{rx}.{rz}.mca"
 
 
 def list_regions(world: Path, dimension: str) -> List[Dict[str, int]]:
-    if dimension == "nether":
-        base = world / "DIM-1" / "region"
-    elif dimension == "end":
-        base = world / "DIM1" / "region"
-    else:
-        base = world / "region"
-    if not base.exists():
+    base = get_dimension_region_dir(world, dimension)
+    if not base.exists() or not base.is_dir():
         return []
     out = []
     pat = re.compile(r"^r\.(-?\d+)\.(-?\d+)\.mca$")
@@ -456,6 +502,42 @@ def old_biome_name(value: Any) -> str:
     return "minecraft:plains"
 
 
+def extract_block_name(entry: Any) -> str:
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict):
+        if "Name" in entry and isinstance(entry["Name"], str):
+            return entry["Name"]
+        if "id" in entry and isinstance(entry["id"], str):
+            return entry["id"]
+        if "" in entry and isinstance(entry[""], str):
+            return entry[""]
+        if "name" in entry and isinstance(entry["name"], str):
+            return entry["name"]
+        for v in entry.values():
+            if isinstance(v, str) and (":" in v or v in AIR_BLOCKS):
+                return v
+    return "minecraft:air"
+
+
+def extract_biome_name(entry: Any) -> str:
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict):
+        if "Name" in entry and isinstance(entry["Name"], str):
+            return entry["Name"]
+        if "id" in entry and isinstance(entry["id"], str):
+            return entry["id"]
+        if "" in entry and isinstance(entry[""], str):
+            return entry[""]
+        if "name" in entry and isinstance(entry["name"], str):
+            return entry["name"]
+        for v in entry.values():
+            if isinstance(v, str) and ":" in v:
+                return v
+    return "minecraft:plains"
+
+
 def section_biome_at(section: Dict[str, Any], x: int, y: int, z: int) -> Optional[str]:
     biomes = section.get("biomes")
     if not isinstance(biomes, dict):
@@ -471,8 +553,7 @@ def section_biome_at(section: Dict[str, Any], x: int, y: int, z: int) -> Optiona
     pi = read_block_state(pdata, idx, palette_bits_needed(len(palette), 1)) if pdata else 0
     if pi >= len(palette):
         pi = 0
-    entry = palette[pi]
-    return entry.get("Name", "minecraft:plains") if isinstance(entry, dict) else str(entry)
+    return extract_biome_name(palette[pi])
 
 
 def level_biome_at(level: Dict[str, Any], x: int, z: int) -> str:
@@ -528,38 +609,38 @@ def surface_from_chunk(root: Dict[str, Any]) -> Tuple[List[Tuple[int, int, int, 
     sections.sort(key=section_y, reverse=True)
     pixels: List[Tuple[int, int, int, int]] = [(0, 0, 0, 0)] * 256
     surface_heights: List[int] = [-9999] * 256
-    heights = chunk_heightmap(level)
 
     modern_sections = []
     old_sections = []
     for s in sections:
-        if isinstance(s.get("block_states"), dict):
-            bs = s["block_states"]
+        bs = s.get("block_states")
+        palette = None
+        pdata: List[int] = []
+        if isinstance(bs, dict):
             palette = bs.get("palette")
-            if isinstance(palette, list) and palette:
-                names = [
-                    entry.get("Name", "minecraft:air") if isinstance(entry, dict) else str(entry)
-                    for entry in palette
-                ]
-                if all(name in SKIP_TOP_BLOCKS for name in names):
-                    continue
-                colors = [block_color(name) if name not in SKIP_TOP_BLOCKS else None for name in names]
-                modern_sections.append((s, palette, bs.get("data") or [], bits_needed(len(palette)), names, colors))
+            pdata = bs.get("data") or []
+        elif "Palette" in s:
+            palette = s.get("Palette")
+            pdata = s.get("BlockStates") or []
+        elif "palette" in s:
+            palette = s.get("palette")
+            pdata = s.get("data") or []
+
+        if isinstance(palette, list) and palette:
+            names = [extract_block_name(entry) for entry in palette]
+            if all(name in SKIP_TOP_BLOCKS for name in names):
+                continue
+            colors = [block_color(name) if name not in SKIP_TOP_BLOCKS else None for name in names]
+            modern_sections.append((s, palette, pdata, bits_needed(len(palette)), names, colors))
         elif isinstance(s.get("Blocks"), (bytes, bytearray)):
             old_sections.append(s)
 
     for z in range(16):
         for x in range(16):
             found = False
-            start_y = heights[z * 16 + x] - 1 if heights else None
             for s, palette, pdata, bits, names, colors in modern_sections:
                 sy = section_y(s)
-                top_y = 15
-                if start_y is not None:
-                    if start_y < sy * 16:
-                        continue
-                    top_y = min(15, start_y - sy * 16)
-                for y in range(top_y, -1, -1):
+                for y in range(15, -1, -1):
                     idx = (y * 16 + z) * 16 + x
                     pi = read_block_state(pdata, idx, bits) if pdata else 0
                     if pi >= len(palette):
@@ -949,6 +1030,26 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 XAERO_NATIVE_EXTS = {".xwmc", ".outdated"}
 
 
+def parse_input_paths(raw: str) -> List[Path]:
+    """Parse single or multiple paths separated by semicolon, comma, pipe, or newline."""
+    delimiters = [";", "\n", "|", ","]
+    parts = [raw]
+    for d in delimiters:
+        new_parts = []
+        for p in parts:
+            new_parts.extend(p.split(d))
+        parts = new_parts
+    out: List[Path] = []
+    for part in parts:
+        clean = part.strip().strip("\"'").strip()
+        if not clean:
+            continue
+        p = Path(clean).expanduser().resolve()
+        if p.exists() and p not in out:
+            out.append(p)
+    return out
+
+
 def prepared_xaero_path(path: Path) -> Path:
     if path.is_file() and path.suffix.lower() == ".zip":
         key = hashlib.sha1(f"{path.resolve()}:{path.stat().st_mtime_ns}".encode("utf-8", errors="replace")).hexdigest()[:16]
@@ -961,71 +1062,71 @@ def prepared_xaero_path(path: Path) -> Path:
                     name = info.filename.replace("\\", "/")
                     if info.is_dir() or name.startswith("/") or ".." in Path(name).parts:
                         continue
-                    if Path(name).suffix.lower() in IMAGE_EXTS:
+                    suffix = Path(name).suffix.lower()
+                    if suffix in IMAGE_EXTS or suffix == ".xwmc" or name.endswith("region.xaero") or name.endswith("cache.xaero"):
                         zf.extract(info, out)
             marker.write_text(str(path), encoding="utf-8")
         return out
     return path
 
 
-def xaero_image_files(path: Path) -> List[Path]:
-    root = prepared_xaero_path(path)
-    if root.is_file() and root.suffix.lower() in IMAGE_EXTS:
-        return [root]
-    if not root.exists() or not root.is_dir():
-        return []
-    files = [p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_EXTS]
-    files.sort(key=lambda p: (len(p.parts), str(p).lower()))
-    return files
-
-
-def xaero_native_cache_files(path: Path) -> List[Path]:
-    root = prepared_xaero_path(path)
-    if root.is_file() and root.suffix.lower() == ".xwmc":
-        return [root]
-    if not root.exists() or not root.is_dir():
-        return []
-    files = [
-        p for p in root.rglob("*.xwmc")
-        if (
-            p.is_file()
-            and p.parent.name.lower().startswith("cache_")
-            and "caves" not in {part.lower() for part in p.parts}
-        )
-    ]
-    files.sort(key=lambda p: str(p).lower())
-    return files
-
-
-def xaero_region_files(path: Path) -> List[Path]:
-    root = prepared_xaero_path(path)
-    if root.is_file() and root.suffix.lower() == ".zip":
-        return [root]
-    if not root.exists() or not root.is_dir():
-        return []
-    files = [
-        p for p in root.rglob("*.zip")
-        if p.is_file() and "caves" not in {part.lower() for part in p.parts}
-    ]
-    files.sort(key=lambda p: str(p).lower())
-    return files
-
-
-def coordinate_from_image_path(path: Path) -> Optional[Tuple[int, int]]:
-    text = " ".join(path.parts[-4:])
-    nums = [int(n) for n in re.findall(r"(?<![A-Za-z0-9])-?\d+(?![A-Za-z0-9])", text)]
-    if len(nums) < 2:
-        return None
-    return nums[-2], nums[-1]
+def coordinate_from_path(path: Path) -> Optional[Tuple[int, int]]:
+    stem = path.stem
+    m = re.search(r"(-?\d+)[_.,\s](-?\d+)$", stem)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    nums = [int(n) for n in re.findall(r"-?\d+", stem)]
+    if len(nums) >= 2:
+        return nums[-2], nums[-1]
+    text = " ".join(path.parts[-3:])
+    nums2 = [int(n) for n in re.findall(r"(?<![A-Za-z0-9])-?\d+(?![A-Za-z0-9])", text)]
+    if len(nums2) >= 2:
+        return nums2[-2], nums2[-1]
+    return None
 
 
 def xaero_dimension_from_path(path: Path) -> str:
-    parts = {p.lower() for p in path.parts}
-    if "dim-1" in parts:
-        return "nether"
-    if "dim1" in parts:
-        return "end"
+    parts = [p.lower() for p in path.parts]
+    for p in parts:
+        if p == "dim-1" or "dim%-1" in p or p == "nether":
+            return "nether"
+        if p == "dim1" or "dim%1" in p or p == "end" or p == "the_end":
+            return "end"
+        if p == "null" or p == "dim0" or p == "overworld":
+            return "overworld"
     return "overworld"
+
+
+def extract_source_info(path: Path, root_path: Path) -> Tuple[str, str, str]:
+    parts = list(path.parts)
+    server_part = ""
+    mw_part = ""
+    for part in parts:
+        lp = part.lower()
+        if "multiplayer" in lp or "singleplayer" in lp:
+            server_part = part
+        if "mw$" in lp:
+            mw_part = part
+    if server_part and mw_part:
+        clean_srv = server_part.replace("Multiplayer_", "").replace("Singleplayer_", "")
+        name = f"{clean_srv} ({mw_part})"
+        source_key = f"{server_part}/{mw_part}"
+    elif server_part:
+        clean_srv = server_part.replace("Multiplayer_", "").replace("Singleplayer_", "")
+        name = clean_srv
+        source_key = server_part
+    elif mw_part:
+        name = mw_part
+        source_key = mw_part
+    else:
+        try:
+            rel = path.relative_to(root_path)
+            name = rel.parts[0] if len(rel.parts) > 1 else root_path.name
+        except Exception:
+            name = path.parent.name
+        source_key = name
+    source_id = hashlib.sha1(source_key.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return source_id, name, str(path.parent)
 
 
 def read_be_i32(data: bytes, pos: int) -> Tuple[int, int]:
@@ -1045,8 +1146,6 @@ def skip_xaero_biome_palette(data: bytes, pos: int) -> int:
     for _ in range(count):
         if pos + 3 > len(data):
             raise ValueError("Unexpected end of Xaero biome palette")
-        # Xaero writes biome names through DataOutputStream.writeUTF, with a
-        # leading null byte in this cache stream before the UTF length.
         name_len = struct.unpack(">H", data[pos + 1:pos + 3])[0]
         pos += 3 + name_len
         if pos > len(data):
@@ -1408,102 +1507,201 @@ def transparent_xaero_tile_path() -> Path:
     return out
 
 
-def xaero_rendered_tile_path(src: Path, region_src: Optional[Path] = None, mode: str = "combined", shade: bool = True) -> Path:
+def render_combined_xaero_tile(
+    dimension: str,
+    rx: int,
+    rz: int,
+    mode: str = "combined",
+    shade: bool = True,
+    active_source_ids: Optional[set[str]] = None,
+) -> Path:
     mode = mode if mode in {"combined", "cache", "fallback", "none"} else "combined"
     if mode == "none":
         return transparent_xaero_tile_path()
-    source_key = f"{src.resolve()}:{src.stat().st_mtime_ns}"
-    if region_src:
-        source_key += f":{region_src.resolve()}:{region_src.stat().st_mtime_ns}"
-    key = hashlib.sha1(f"xwmc-v6-{mode}-shade-{int(shade)}:{source_key}".encode("utf-8", errors="replace")).hexdigest()[:16]
-    out = CACHE_ROOT / "xaero_native_tiles" / f"{key}.png"
-    newest_source = max(src.stat().st_mtime, region_src.stat().st_mtime if region_src else src.stat().st_mtime)
+
+    layers = XAERO_TILES_MAP.get((dimension, rx, rz), [])
+    if active_source_ids is not None:
+        layers = [l for l in layers if l["source_id"] in active_source_ids]
+
+    if not layers:
+        return transparent_xaero_tile_path()
+
+    # Build deterministic cache key from all layer paths and mtimes
+    key_parts = [f"xwmc-v8-{mode}-shade-{int(shade)}", f"dim-{dimension}:{rx},{rz}"]
+    newest_source = 0.0
+    for l in sorted(layers, key=lambda x: x["source_id"]):
+        s_mtime = l.get("mtime", 0.0)
+        newest_source = max(newest_source, s_mtime)
+        key_parts.append(f"{l['source_id']}:{l.get('xwmc')}:{l.get('zip')}:{l.get('image')}:{s_mtime}")
+
+    key_hash = hashlib.sha1(":".join(key_parts).encode("utf-8", errors="replace")).hexdigest()[:18]
+    out = CACHE_ROOT / "xaero_native_tiles" / f"{key_hash}.png"
+
     if out.exists() and out.stat().st_mtime >= newest_source:
         return out
+
     out.parent.mkdir(parents=True, exist_ok=True)
-    img = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
-    if mode in {"combined", "fallback"}:
-        fallback_src = region_src or (src if src.suffix.lower() == ".zip" else None)
-        if fallback_src:
-            img = render_xaero_region_tile(fallback_src, shade)
-    if mode in {"combined", "cache"} and src.suffix.lower() == ".xwmc":
-        cached = render_xaero_xwmc_tile(src)
-        img.alpha_composite(cached)
+    composite = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+
+    # Sort layers by mtime ascending (oldest first, newest on top)
+    sorted_layers = sorted(layers, key=lambda l: l.get("mtime", 0.0))
+    for l in sorted_layers:
+        try:
+            if l.get("image"):
+                with Image.open(l["image"]) as img:
+                    composite.alpha_composite(img.convert("RGBA").resize((512, 512), Image.Resampling.NEAREST))
+                continue
+
+            layer_img = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+            if mode in {"combined", "fallback"} and l.get("zip"):
+                try:
+                    layer_img = render_xaero_region_tile(Path(l["zip"]), shade)
+                except Exception:
+                    pass
+            if mode in {"combined", "cache"} and l.get("xwmc"):
+                try:
+                    cached = render_xaero_xwmc_tile(Path(l["xwmc"]))
+                    layer_img.alpha_composite(cached)
+                except Exception:
+                    pass
+            composite.alpha_composite(layer_img)
+        except Exception:
+            continue
+
     tmp = out.with_suffix(".tmp.png")
-    img.save(tmp, "PNG", optimize=False, compress_level=1)
+    composite.save(tmp, "PNG", optimize=False, compress_level=1)
     tmp.replace(out)
     return out
 
 
-def scan_xaero_map(path: Path) -> Optional[Dict[str, Any]]:
-    files = xaero_image_files(path)
-    native_files = [] if files else xaero_native_cache_files(path)
-    region_files = [] if files else xaero_region_files(path)
-    if not files and not native_files and not region_files:
+def scan_xaero_maps(paths: List[Path]) -> Optional[Dict[str, Any]]:
+    global XAERO_PATHS, XAERO_SOURCES, XAERO_TILES_MAP, XAERO_ENABLED_SOURCES, XAERO_TILES
+    if not paths:
         return None
-    tiles: List[Dict[str, Any]] = []
-    used = set()
-    for i, p in enumerate(files):
-        coord = coordinate_from_image_path(p)
-        if coord is None:
-            if len(files) == 1:
-                coord = (0, 0)
-            else:
-                side = math.ceil(math.sqrt(len(files)))
-                coord = (i % side, i // side)
-        rx, rz = coord
-        while (rx, rz) in used:
-            rx += 1
-        used.add((rx, rz))
-        try:
-            with Image.open(p) as img:
-                width, height = img.size
-        except Exception:
+
+    raw_files: List[Tuple[Path, Path]] = []  # (file_path, root_source_path)
+    for p in paths:
+        root = prepared_xaero_path(p)
+        if root.is_file():
+            raw_files.append((root, root))
+        elif root.is_dir():
+            for f in root.rglob("*"):
+                if f.is_file():
+                    raw_files.append((f, root))
+
+    if not raw_files:
+        return None
+
+    # Group files into sources and layer mapping
+    source_catalog: Dict[str, Dict[str, Any]] = {}
+    tiles_map: Dict[Tuple[str, int, int], Dict[str, Dict[str, Any]]] = {}  # (dim, rx, rz) -> { source_id: layer_dict }
+
+    for f, root in raw_files:
+        parts_lower = [part.lower() for part in f.parts]
+        if "caves" in parts_lower:
             continue
-        tiles.append({"rx": rx, "rz": rz, "path": str(p), "width": width, "height": height, "kind": "image", "dimension": "overworld"})
-    region_by_key: Dict[Tuple[str, int, int], Path] = {}
-    for p in region_files:
-        coord = coordinate_from_image_path(p)
-        if coord is None:
+        suffix = f.suffix.lower()
+        if suffix not in IMAGE_EXTS and suffix != ".xwmc" and suffix != ".zip":
             continue
-        dim = xaero_dimension_from_path(p)
-        region_by_key[(dim, coord[0], coord[1])] = p
-    for p in native_files:
-        coord = coordinate_from_image_path(p)
+
+        coord = coordinate_from_path(f)
         if coord is None:
             continue
         rx, rz = coord
-        dim = xaero_dimension_from_path(p)
+        dim = xaero_dimension_from_path(f)
+        source_id, source_name, source_folder = extract_source_info(f, root)
+
+        if source_id not in source_catalog:
+            source_catalog[source_id] = {
+                "id": source_id,
+                "name": source_name,
+                "path": source_folder,
+                "regions": set(),
+                "dimensions": set(),
+                "enabled": True,
+            }
+        source_catalog[source_id]["regions"].add((dim, rx, rz))
+        source_catalog[source_id]["dimensions"].add(dim)
+
         key = (dim, rx, rz)
-        while key in used:
-            rx += 1
-            key = (dim, rx, rz)
-        used.add(key)
-        region_path = region_by_key.get((dim, coord[0], coord[1]))
-        tile = {"rx": rx, "rz": rz, "path": str(p), "width": 512, "height": 512, "kind": "xwmc", "dimension": dim}
-        if region_path:
-            tile["regionPath"] = str(region_path)
-        tiles.append(tile)
-    for (dim, rx, rz), p in region_by_key.items():
-        key = (dim, rx, rz)
-        if key in used:
-            continue
-        used.add(key)
-        tiles.append({"rx": rx, "rz": rz, "path": str(p), "width": 512, "height": 512, "kind": "xaero_region", "dimension": dim})
-    if not tiles:
+        if key not in tiles_map:
+            tiles_map[key] = {}
+        if source_id not in tiles_map[key]:
+            tiles_map[key][source_id] = {
+                "source_id": source_id,
+                "source_name": source_name,
+                "mtime": f.stat().st_mtime,
+                "dimension": dim,
+                "rx": rx,
+                "rz": rz,
+            }
+
+        layer = tiles_map[key][source_id]
+        layer["mtime"] = max(layer["mtime"], f.stat().st_mtime)
+
+        if suffix in IMAGE_EXTS:
+            layer["image"] = str(f)
+        elif suffix == ".xwmc":
+            layer["xwmc"] = str(f)
+        elif suffix == ".zip":
+            layer["zip"] = str(f)
+
+    if not tiles_map:
         return None
+
+    # Convert to flattened XAERO_TILES_MAP: (dim, rx, rz) -> list of layers
+    final_tiles_map: Dict[Tuple[str, int, int], List[Dict[str, Any]]] = {}
+    tiles_list: List[Dict[str, Any]] = []
+
+    for (dim, rx, rz), src_dict in tiles_map.items():
+        layers = list(src_dict.values())
+        final_tiles_map[(dim, rx, rz)] = layers
+        tiles_list.append({
+            "rx": rx,
+            "rz": rz,
+            "dimension": dim,
+            "layersCount": len(layers),
+            "sources": [l["source_name"] for l in layers],
+            "kind": "xaero_combined" if len(layers) > 1 else ("xwmc" if layers[0].get("xwmc") else "xaero_region"),
+            "width": 512,
+            "height": 512,
+        })
+
+    sources_list = []
+    for s_id, s_data in sorted(source_catalog.items(), key=lambda x: x[1]["name"]):
+        sources_list.append({
+            "id": s_id,
+            "name": s_data["name"],
+            "path": s_data["path"],
+            "regionCount": len(s_data["regions"]),
+            "dimensions": sorted(list(s_data["dimensions"])),
+            "enabled": True,
+        })
+
+    XAERO_PATHS = paths
+    XAERO_SOURCES = sources_list
+    XAERO_TILES_MAP = final_tiles_map
+    XAERO_ENABLED_SOURCES = {s["id"] for s in sources_list}
+    XAERO_TILES = tiles_list
+
     dims = {
-        "overworld": sum(1 for t in tiles if t.get("dimension") == "overworld"),
-        "nether": sum(1 for t in tiles if t.get("dimension") == "nether"),
-        "end": sum(1 for t in tiles if t.get("dimension") == "end"),
+        "overworld": sum(1 for (d, _, _) in final_tiles_map.keys() if d == "overworld"),
+        "nether": sum(1 for (d, _, _) in final_tiles_map.keys() if d == "nether"),
+        "end": sum(1 for (d, _, _) in final_tiles_map.keys() if d == "end"),
     }
+
+    total_unique = len(final_tiles_map)
+    combined_name = f"Combined Xaero Maps ({len(sources_list)} sources)" if len(sources_list) > 1 else sources_list[0]["name"]
+
     return {
-        "path": str(path),
-        "name": path.stem if path.is_file() else path.name,
+        "path": "; ".join(str(p) for p in paths),
+        "name": combined_name,
         "valid": True,
         "type": "xaero",
-        "tiles": tiles,
+        "combined": len(sources_list) > 1,
+        "sources": sources_list,
         "dimensions": dims,
+        "totalRegions": total_unique,
     }
 
 
@@ -1519,16 +1717,7 @@ def xaero_bounds(tiles: List[Dict[str, Any]]) -> Dict[str, int]:
 
 
 def xaero_tile_at(dimension: str, rx: int, rz: int, mode: str = "combined", shade: bool = True) -> Optional[Path]:
-    for t in XAERO_TILES:
-        if t["rx"] == rx and t["rz"] == rz and t.get("dimension", "overworld") == dimension:
-            p = Path(t["path"])
-            if t.get("kind") == "xwmc":
-                region_path = Path(t["regionPath"]) if t.get("regionPath") else None
-                return xaero_rendered_tile_path(p, region_path, mode, shade)
-            if t.get("kind") == "xaero_region":
-                return xaero_rendered_tile_path(p, None, mode if mode != "cache" else "none", shade)
-            return p
-    return None
+    return render_combined_xaero_tile(dimension, rx, rz, mode, shade, XAERO_ENABLED_SOURCES)
 
 
 def export_xaero_png(dimension: str = "overworld", scale: int = 1) -> Tuple[bytes, str]:
@@ -1540,42 +1729,66 @@ def export_xaero_png(dimension: str = "overworld", scale: int = 1) -> Tuple[byte
         img.save(buf, "PNG", optimize=False, compress_level=1)
         return buf.getvalue(), "xaero-empty.png"
     bounds = xaero_bounds(tiles)
-    tile_size = max(max(t.get("width", 512), t.get("height", 512)) for t in tiles)
+    tile_size = 512
     width = (bounds["maxRx"] - bounds["minRx"] + 1) * tile_size
     height = (bounds["maxRz"] - bounds["minRz"] + 1) * tile_size
     img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     for t in tiles:
+        rx, rz = t["rx"], t["rz"]
         try:
-            if t.get("kind") == "xwmc":
-                region_path = Path(t["regionPath"]) if t.get("regionPath") else None
-                tile_path = xaero_rendered_tile_path(Path(t["path"]), region_path)
-            elif t.get("kind") == "xaero_region":
-                tile_path = xaero_rendered_tile_path(Path(t["path"]))
-            else:
-                tile_path = Path(t["path"])
+            tile_path = render_combined_xaero_tile(dimension, rx, rz, "combined", True, XAERO_ENABLED_SOURCES)
             with Image.open(tile_path) as tile:
-                x = (t["rx"] - bounds["minRx"]) * tile_size
-                z = (t["rz"] - bounds["minRz"]) * tile_size
-                img.alpha_composite(tile.convert("RGBA").resize((tile_size, tile_size), Image.Resampling.NEAREST), (x, z))
+                x = (rx - bounds["minRx"]) * tile_size
+                z = (rz - bounds["minRz"]) * tile_size
+                img.alpha_composite(tile.convert("RGBA"), (x, z))
         except Exception:
             continue
     if scale > 1:
         img = img.resize((width * scale, height * scale), Image.Resampling.NEAREST)
     buf = io.BytesIO()
     img.save(buf, "PNG", optimize=False, compress_level=1)
-    return buf.getvalue(), f"xaero-{dimension}-map-{scale}x.png"
+    return buf.getvalue(), f"xaero-combined-{dimension}-map-{scale}x.png"
+
+
+def export_merged_xaero_zip() -> Tuple[bytes, str]:
+    """Export a unified merged Xaero World Map zip archive ready for Minecraft."""
+    buf = io.BytesIO()
+    dim_folder_map = {
+        "overworld": "null",
+        "nether": "DIM-1",
+        "end": "DIM1",
+    }
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("server_config.txt", "server_teleport:false\n")
+        for dim, folder in dim_folder_map.items():
+            zf.writestr(f"{folder}/dimension_config.txt", "dim_teleport:false\n")
+            dim_tiles = [k for k in XAERO_TILES_MAP.keys() if k[0] == dim]
+            for (_, rx, rz) in dim_tiles:
+                layers = XAERO_TILES_MAP.get((dim, rx, rz), [])
+                active_layers = [l for l in layers if l["source_id"] in XAERO_ENABLED_SOURCES]
+                if not active_layers:
+                    continue
+                # If single layer has zip, copy it
+                best_zip = next((l["zip"] for l in reversed(active_layers) if l.get("zip")), None)
+                if best_zip and Path(best_zip).exists():
+                    zf.write(best_zip, f"{folder}/mw$combined/{rx}_{rz}.zip")
+                best_xwmc = next((l["xwmc"] for l in reversed(active_layers) if l.get("xwmc")), None)
+                if best_xwmc and Path(best_xwmc).exists():
+                    zf.write(best_xwmc, f"{folder}/mw$combined/cache_1/{rx}_{rz}.xwmc")
+    return buf.getvalue(), "combined-xaero-world-map.zip"
 
 
 def detect_world(path: Path) -> Dict[str, Any]:
+    world = resolve_world_root(path)
     dims = {}
     for dim in ("overworld", "nether", "end"):
-        regs = list_regions(path, dim)
+        regs = list_regions(world, dim)
         dims[dim] = len(regs)
     return {
-        "path": str(path),
-        "name": path.name,
+        "path": str(world),
+        "name": world.name,
         "type": "world",
-        "valid": (path / "level.dat").exists() or any(dims.values()),
+        "valid": (world / "level.dat").exists() or any(dims.values()),
         "dimensions": dims,
     }
 
@@ -1620,25 +1833,43 @@ def restart_app(server: ThreadingHTTPServer) -> bool:
     return True
 
 
+class ViewerServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc_type, _, _ = sys.exc_info()
+        if exc_type in (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, KeyboardInterrupt):
+            return
+        super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "MCWorldViewer/1.0"
+    server_version = "MCWorldViewer/1.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
 
     def do_GET(self):
-        global WORLD_PATH, WORLD_SOURCE, XAERO_PATH, XAERO_TILES
+        global WORLD_PATH, WORLD_SOURCE, XAERO_PATH, XAERO_PATHS, XAERO_TILES, XAERO_SOURCES, XAERO_ENABLED_SOURCES
         path, qs = parse_query(self.path)
         try:
             if path == "/api/status":
                 with WORLD_LOCK:
-                    if WORLD_SOURCE == "xaero" and XAERO_PATH:
+                    if WORLD_SOURCE == "xaero" and XAERO_PATHS:
+                        dims = {
+                            "overworld": sum(1 for (d, _, _) in XAERO_TILES_MAP.keys() if d == "overworld"),
+                            "nether": sum(1 for (d, _, _) in XAERO_TILES_MAP.keys() if d == "nether"),
+                            "end": sum(1 for (d, _, _) in XAERO_TILES_MAP.keys() if d == "end"),
+                        }
                         info = {
-                            "path": str(XAERO_PATH),
-                            "name": XAERO_PATH.stem if XAERO_PATH.is_file() else XAERO_PATH.name,
+                            "path": "; ".join(str(p) for p in XAERO_PATHS),
+                            "name": f"Combined Xaero Maps ({len(XAERO_SOURCES)} sources)" if len(XAERO_SOURCES) > 1 else (XAERO_SOURCES[0]["name"] if XAERO_SOURCES else "Xaero Map"),
                             "type": "xaero",
+                            "combined": len(XAERO_SOURCES) > 1,
                             "valid": True,
-                            "dimensions": {"overworld": len(XAERO_TILES), "nether": 0, "end": 0},
+                            "sources": XAERO_SOURCES,
+                            "dimensions": dims,
+                            "totalRegions": len(XAERO_TILES_MAP),
                         }
                     else:
                         info = detect_world(WORLD_PATH) if WORLD_PATH else None
@@ -1650,43 +1881,120 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/open":
                 raw = qs.get("path", [""])[0]
-                p = Path(raw).expanduser().resolve()
-                if not p.exists():
-                    return json_response(self, {"error": "Folder does not exist."}, 400)
-                info = detect_world(p) if p.is_dir() else {"valid": False}
-                if info["valid"]:
-                    with WORLD_LOCK:
-                        WORLD_PATH = p
-                        WORLD_SOURCE = "world"
-                        XAERO_PATH = None
-                        XAERO_TILES = []
-                else:
-                    xaero_info = scan_xaero_map(p)
-                    if not xaero_info:
-                        return json_response(self, {"error": "That path is not a Minecraft Java save or a readable Xaero/exported map image folder/zip."}, 400)
-                    with WORLD_LOCK:
-                        WORLD_PATH = None
-                        WORLD_SOURCE = "xaero"
-                        XAERO_PATH = p
-                        XAERO_TILES = xaero_info["tiles"]
-                    info = {k: v for k, v in xaero_info.items() if k != "tiles"}
+                parsed_paths = parse_input_paths(raw)
+                if not parsed_paths:
+                    return json_response(self, {"error": "Folder or file path does not exist."}, 400)
+
+                # Check if it's a single standard Minecraft Java world save
+                if len(parsed_paths) == 1 and parsed_paths[0].is_dir():
+                    info = detect_world(parsed_paths[0])
+                    if info["valid"]:
+                        with WORLD_LOCK:
+                            WORLD_PATH = Path(info["path"])
+                            WORLD_SOURCE = "world"
+                            XAERO_PATH = None
+                            XAERO_PATHS = []
+                            XAERO_TILES = []
+                            XAERO_SOURCES = []
+                            XAERO_TILES_MAP = {}
+                            XAERO_ENABLED_SOURCES = set()
+                        return json_response(self, {"world": info})
+
+                # Scan as single or combined Xaero maps / image sources
+                xaero_info = scan_xaero_maps(parsed_paths)
+                if not xaero_info:
+                    return json_response(self, {"error": "Path is not a Minecraft save or readable Xaero map/image source."}, 400)
+
+                with WORLD_LOCK:
+                    WORLD_PATH = None
+                    WORLD_SOURCE = "xaero"
+                    XAERO_PATH = parsed_paths[0]
+                    XAERO_PATHS = parsed_paths
+
+                info = {k: v for k, v in xaero_info.items() if k != "tiles"}
                 return json_response(self, {"world": info})
+
+            if path == "/api/xaero/sources":
+                with WORLD_LOCK:
+                    return json_response(self, {
+                        "sources": XAERO_SOURCES,
+                        "enabled": list(XAERO_ENABLED_SOURCES),
+                    })
+
+            if path == "/api/xaero/toggle-source":
+                source_id = qs.get("id", [""])[0]
+                enabled = qs.get("enabled", ["1"])[0] not in {"0", "false", "False"}
+                with WORLD_LOCK:
+                    if enabled:
+                        XAERO_ENABLED_SOURCES.add(source_id)
+                    else:
+                        XAERO_ENABLED_SOURCES.discard(source_id)
+                    for s in XAERO_SOURCES:
+                        if s["id"] == source_id:
+                            s["enabled"] = enabled
+                    # Recalculate dimensions for active sources
+                    active_dims = {"overworld": 0, "nether": 0, "end": 0}
+                    for (d, rx, rz), layers in XAERO_TILES_MAP.items():
+                        if any(l["source_id"] in XAERO_ENABLED_SOURCES for l in layers):
+                            if d in active_dims:
+                                active_dims[d] += 1
+                return json_response(self, {
+                    "sources": XAERO_SOURCES,
+                    "enabled": list(XAERO_ENABLED_SOURCES),
+                    "dimensions": active_dims,
+                })
+
+            if path == "/api/xaero/set-sources":
+                ids_str = qs.get("ids", [""])[0]
+                active_ids = set(filter(None, ids_str.split(","))) if ids_str else set()
+                with WORLD_LOCK:
+                    XAERO_ENABLED_SOURCES = active_ids
+                    for s in XAERO_SOURCES:
+                        s["enabled"] = s["id"] in active_ids
+                    active_dims = {"overworld": 0, "nether": 0, "end": 0}
+                    for (d, rx, rz), layers in XAERO_TILES_MAP.items():
+                        if any(l["source_id"] in XAERO_ENABLED_SOURCES for l in layers):
+                            if d in active_dims:
+                                active_dims[d] += 1
+                return json_response(self, {
+                    "sources": XAERO_SOURCES,
+                    "enabled": list(XAERO_ENABLED_SOURCES),
+                    "dimensions": active_dims,
+                })
+
+            if path == "/api/xaero/export-merged":
+                with WORLD_LOCK:
+                    source = WORLD_SOURCE
+                if source != "xaero":
+                    return json_response(self, {"error": "No Xaero map loaded."}, 400)
+                data, filename = export_merged_xaero_zip()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
 
             if path == "/api/regions":
                 dim = qs.get("dimension", ["overworld"])[0]
                 with WORLD_LOCK:
                     world = WORLD_PATH
                     source = WORLD_SOURCE
-                    xaero_tiles = [t for t in XAERO_TILES if t.get("dimension", "overworld") == dim]
-                if source == "xaero":
-                    regs = [{"rx": t["rx"], "rz": t["rz"]} for t in xaero_tiles]
-                    bounds = xaero_bounds(xaero_tiles)
-                    return json_response(self, {
-                        "regions": regs,
-                        "totalRegions": len(regs),
-                        "source": "xaero",
-                        "bounds": bounds,
-                    })
+                    if source == "xaero":
+                        active_regs = []
+                        for (d, rx, rz), layers in XAERO_TILES_MAP.items():
+                            if d == dim and (not XAERO_ENABLED_SOURCES or any(l["source_id"] in XAERO_ENABLED_SOURCES for l in layers)):
+                                active_regs.append({"rx": rx, "rz": rz})
+                        bounds = xaero_bounds(active_regs)
+                        return json_response(self, {
+                            "regions": active_regs,
+                            "totalRegions": len(active_regs),
+                            "source": "xaero",
+                            "bounds": bounds,
+                        })
+
                 if not world:
                     return json_response(self, {"error": "No world folder selected."}, 400)
                 all_regs = list_regions(world, dim)
@@ -1707,9 +2015,12 @@ class Handler(BaseHTTPRequestHandler):
                 with WORLD_LOCK:
                     world = WORLD_PATH
                     source = WORLD_SOURCE
-                    xaero_count = sum(1 for t in XAERO_TILES if t.get("dimension", "overworld") == dim)
-                if source == "xaero":
-                    return json_response(self, {"started": False, "regions": xaero_count, "source": "xaero"})
+                    if source == "xaero":
+                        active_count = sum(
+                            1 for (d, _, _), layers in XAERO_TILES_MAP.items()
+                            if d == dim and (not XAERO_ENABLED_SOURCES or any(l["source_id"] in XAERO_ENABLED_SOURCES for l in layers))
+                        )
+                        return json_response(self, {"started": False, "regions": active_count, "source": "xaero"})
                 if not world:
                     return json_response(self, {"error": "No world folder selected."}, 400)
                 regs = connected_region_area(list_regions(world, dim))
@@ -1721,11 +2032,14 @@ class Handler(BaseHTTPRequestHandler):
                 with WORLD_LOCK:
                     world = WORLD_PATH
                     source = WORLD_SOURCE
-                    xaero_tiles = [t for t in XAERO_TILES if t.get("dimension", "overworld") == dim]
-                if source == "xaero":
-                    regions = [{"rx": t["rx"], "rz": t["rz"], "status": "cached", "chunks": list(range(1024))} for t in xaero_tiles]
-                    total = len(regions) * 1024
-                    return json_response(self, {"regions": regions, "cachedChunks": total, "newChunks": 0, "totalChunks": total, "source": "xaero"})
+                    if source == "xaero":
+                        active_regs = [
+                            {"rx": rx, "rz": rz, "status": "cached", "chunks": list(range(1024))}
+                            for (d, rx, rz), layers in XAERO_TILES_MAP.items()
+                            if d == dim and (not XAERO_ENABLED_SOURCES or any(l["source_id"] in XAERO_ENABLED_SOURCES for l in layers))
+                        ]
+                        total = len(active_regs) * 1024
+                        return json_response(self, {"regions": active_regs, "cachedChunks": total, "newChunks": 0, "totalChunks": total, "source": "xaero"})
                 if not world:
                     return json_response(self, {"error": "No world folder selected."}, 400)
                 regs = connected_region_area(list_regions(world, dim))
@@ -1826,8 +2140,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            return
+        except KeyboardInterrupt:
+            return
         except Exception as exc:
-            json_response(self, {"error": str(exc)}, 500)
+            try:
+                json_response(self, {"error": str(exc)}, 500)
+            except Exception:
+                pass
+
 
 
 def find_free_port(start: int = 8765) -> int:
@@ -1860,7 +2182,7 @@ def main() -> int:
             print(f"World folder not found: {p}", file=sys.stderr)
 
     port = find_free_port(args.port)
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = ViewerServer(("127.0.0.1", port), Handler)
     url = f"http://127.0.0.1:{port}/"
     print(f"Minecraft World Viewer running at {url}")
     print(f"Region render workers: {RENDER_WORKERS}")
@@ -1875,6 +2197,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
+        shutdown_render_pool()
         server.server_close()
     return 0
 
