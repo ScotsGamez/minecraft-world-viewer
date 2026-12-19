@@ -2,30 +2,33 @@
 
 mod anvil;
 mod colors;
+mod combiner;
 mod nbt;
 mod server;
 mod state;
 mod xaero;
 
+use std::fs::File;
+use std::io::BufWriter;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use tiny_http::Server;
 
-use crate::anvil::detect_world;
+use crate::anvil::{detect_world, export_map_png_to_writer};
 use crate::server::handle_request;
 use crate::state::{AppState, WorldSourceKind};
-use crate::xaero::{parse_input_paths, scan_xaero_maps};
+use crate::xaero::{export_xaero_png_to_writer, parse_input_paths, scan_xaero_maps};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "minecraft-world-viewer",
     version,
-    about = "Fast native Rust local browser viewer and combiner for Minecraft Java saves & Xaero's World Map"
+    about = "Fast native Rust local browser viewer and parallel photo combiner for Minecraft Java saves & Xaero's World Map"
 )]
 struct Cli {
     /// Folder path, file path, or semicolon-separated list of paths
@@ -39,13 +42,25 @@ struct Cli {
     #[arg(long, default_value_t = 8765)]
     port: u16,
 
-    /// Parallel CPU worker threads for uncached region rendering
+    /// Parallel CPU worker threads for region rendering & photo combining
     #[arg(long)]
     workers: Option<usize>,
 
     /// Do not open the web browser automatically
     #[arg(long)]
     no_browser: bool,
+
+    /// Run headless Rust photo combiner and write combined PNG directly to this file path
+    #[arg(long, value_name = "OUTPUT_PNG")]
+    export: Option<PathBuf>,
+
+    /// Dimension for --export (overworld, nether, end)
+    #[arg(long, default_value = "overworld")]
+    dimension: String,
+
+    /// Scale multiplier (1-4) for --export
+    #[arg(long, default_value_t = 2)]
+    scale: u32,
 }
 
 fn find_free_port(host: &str, start: u16) -> Result<u16, String> {
@@ -113,6 +128,64 @@ fn main() {
         }
     }
 
+    // Headless Rust Photo Combiner CLI mode (--export output.png)
+    if let Some(out_path) = &cli.export {
+        let (world_path, is_xaero) = {
+            let guard = state.world.read().expect("world lock poisoned");
+            (
+                guard.world_path.clone(),
+                guard.source_kind == Some(WorldSourceKind::Xaero),
+            )
+        };
+        if world_path.is_none() && !is_xaero {
+            eprintln!("Provide a valid Minecraft save, Xaero map, or tile image folder to --export.");
+            std::process::exit(1);
+        }
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    eprintln!("Failed to create output directory: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let file = match File::create(out_path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("Failed to create {}: {e}", out_path.display());
+                std::process::exit(1);
+            }
+        };
+        let mut writer = BufWriter::with_capacity(512 * 1024, file);
+        let t0 = Instant::now();
+        let res = if let Some(world) = world_path {
+            export_map_png_to_writer(&state, &world, &cli.dimension, cli.scale, &mut writer)
+        } else {
+            export_xaero_png_to_writer(&state, &cli.dimension, cli.scale, &mut writer)
+        };
+        match res {
+            Ok((w, h, _)) => {
+                let _ = std::io::Write::flush(&mut writer);
+                let size_mb = std::fs::metadata(out_path)
+                    .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+                    .unwrap_or(0.0);
+                println!(
+                    "Combined {}x{} PNG ({:.2} MB) written to {} in {:.2}s",
+                    w,
+                    h,
+                    size_mb,
+                    out_path.display(),
+                    t0.elapsed().as_secs_f64()
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("Photo combine failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let port = match find_free_port(&cli.host, cli.port) {
         Ok(p) => p,
         Err(e) => {
@@ -131,7 +204,10 @@ fn main() {
     };
 
     let url = format!("http://{}:{}/", cli.host, port);
-    println!("Minecraft World Viewer (Rust v{}) running at {url}", env!("CARGO_PKG_VERSION"));
+    println!(
+        "Minecraft World Viewer (Rust v{}) running at {url}",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("Region render workers: {}", state.render_workers);
     {
         let guard = state.world.read().expect("world lock poisoned");

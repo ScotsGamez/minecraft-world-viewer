@@ -60,19 +60,11 @@ pub struct XaeroLayer {
     pub zip: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone)]
-pub struct XaeroTileSummary {
-    pub rx: i32,
-    pub rz: i32,
-    pub dimension: String,
-}
-
 #[derive(Debug, Default)]
 pub struct WorldState {
     pub world_path: Option<PathBuf>,
     pub source_kind: Option<WorldSourceKind>,
     pub xaero_paths: Vec<PathBuf>,
-    pub xaero_tiles: Vec<XaeroTileSummary>,
     pub xaero_tiles_map: HashMap<(String, i32, i32), Vec<XaeroLayer>>,
     pub xaero_sources: Vec<XaeroSource>,
     pub xaero_enabled_sources: HashSet<String>,

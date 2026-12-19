@@ -196,7 +196,6 @@ fn handle_open(req: Request, state: &AppState, qs: &HashMap<String, String>) {
                 guard.world_path = Some(Path::new(&info.path).to_path_buf());
                 guard.source_kind = Some(WorldSourceKind::World);
                 guard.xaero_paths.clear();
-                guard.xaero_tiles.clear();
                 guard.xaero_sources.clear();
                 guard.xaero_tiles_map.clear();
                 guard.xaero_enabled_sources.clear();

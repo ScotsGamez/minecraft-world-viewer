@@ -6,7 +6,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use image::imageops::{resize, FilterType};
 use image::{Rgba, RgbaImage};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -16,10 +15,11 @@ use crate::colors::{
     apply_precomputed_tint, biome_tinted_color, block_alpha, hillshade_relief, old_id_color,
     shade, PrecomputedBiome, PrecomputedBlock,
 };
+use crate::combiner::{combine_tiles_to_png_bytes, combine_tiles_to_png_writer};
 use crate::nbt::{decompress_chunk_bytes, parse_chunk_surface, LegacyBiomes, RawChunk, RawSection};
 use crate::state::{
-    alpha_composite_at, atomic_write_bytes, encode_png_fast, file_mtime_secs, normalize_path,
-    sha1_hex, AppState, Bounds, RegionCoord, CACHE_VERSION,
+    atomic_write_bytes, encode_png_fast, file_mtime_secs, normalize_path, sha1_hex, AppState,
+    Bounds, RegionCoord, CACHE_VERSION,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -1040,6 +1040,64 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+/// Loads a region's RGBA tile from fresh disk cache, or renders it directly without PNG re-decode.
+pub fn get_tile_image(
+    state: &AppState,
+    world: &Path,
+    dimension: &str,
+    rx: i32,
+    rz: i32,
+) -> Option<RgbaImage> {
+    let out = tile_cache_path(&state.cache_root, world, dimension, rx, rz);
+    if tile_cache_is_fresh(&state.cache_root, world, dimension, rx, rz) {
+        if let Ok(img) = image::open(&out) {
+            return Some(img.to_rgba8());
+        }
+    }
+    let key = out.to_string_lossy().into_owned();
+    let lock = state.get_tile_lock(&key);
+    let _guard = lock.lock().expect("tile lock poisoned");
+    if tile_cache_is_fresh(&state.cache_root, world, dimension, rx, rz) {
+        if let Ok(img) = image::open(&out) {
+            return Some(img.to_rgba8());
+        }
+    }
+    let img = render_region(world, dimension, rx, rz);
+    if let Ok(png_bytes) = encode_png_fast(&img) {
+        let _ = atomic_write_bytes(&out, &png_bytes);
+    }
+    Some(img)
+}
+
+pub fn export_map_png_to_writer<W: std::io::Write>(
+    state: &AppState,
+    world: &Path,
+    dimension: &str,
+    scale: u32,
+    out: &mut W,
+) -> Result<(u32, u32, String), String> {
+    let scale = scale.clamp(1, 4);
+    let regions = connected_region_area(&list_regions(world, dimension));
+    let world_name = world
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "world".to_string());
+    let safe_name = sanitize_filename(&world_name);
+    if regions.is_empty() {
+        let img = RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
+        let bytes = encode_png_fast(&img)?;
+        out.write_all(&bytes)
+            .map_err(|e| format!("PNG write error: {e}"))?;
+        return Ok((1, 1, format!("{safe_name}-{dimension}-empty.png")));
+    }
+
+    let coords: Vec<(i32, i32)> = regions.iter().map(|r| (r.rx, r.rz)).collect();
+    let (w, h) = combine_tiles_to_png_writer(&coords, 512, scale, |rx, rz| {
+        get_tile_image(state, world, dimension, rx, rz)
+    }, out)?;
+    Ok((w, h, format!("{safe_name}-{dimension}-map-{scale}x.png")))
+}
+
 pub fn export_map_png(
     state: &AppState,
     world: &Path,
@@ -1052,44 +1110,16 @@ pub fn export_map_png(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "world".to_string());
+    let safe_name = sanitize_filename(&world_name);
     if regions.is_empty() {
         let img = RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
-        return Ok((encode_png_fast(&img)?, format!("{world_name}-{dimension}-empty.png")));
+        return Ok((encode_png_fast(&img)?, format!("{safe_name}-{dimension}-empty.png")));
     }
-
-    // Ensure all tiles are rendered & decoded in parallel before compositing
-    let ordered = sort_regions_center_out(&regions);
-    let decoded_tiles: Vec<(i32, i32, RgbaImage)> = ordered
-        .par_iter()
-        .filter_map(|r| {
-            let tile_path = get_tile(state, world, dimension, r.rx, r.rz).ok()?;
-            let tile = image::open(&tile_path).ok()?.to_rgba8();
-            Some((r.rx, r.rz, tile))
-        })
-        .collect();
-
-    let bounds = compute_bounds(&regions);
-    let width = ((bounds.max_rx - bounds.min_rx + 1) as u32) * 512;
-    let height = ((bounds.max_rz - bounds.min_rz + 1) as u32) * 512;
-    let mut img = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 0]));
-
-    for (rx, rz, tile) in decoded_tiles {
-        let ox = ((rx - bounds.min_rx) as u32) * 512;
-        let oz = ((rz - bounds.min_rz) as u32) * 512;
-        alpha_composite_at(&mut img, &tile, ox, oz);
-    }
-
-    let final_img = if scale > 1 {
-        resize(&img, width * scale, height * scale, FilterType::Nearest)
-    } else {
-        img
-    };
-
-    let safe_name = sanitize_filename(&world_name);
-    Ok((
-        encode_png_fast(&final_img)?,
-        format!("{safe_name}-{dimension}-map-{scale}x.png"),
-    ))
+    let coords: Vec<(i32, i32)> = regions.iter().map(|r| (r.rx, r.rz)).collect();
+    let bytes = combine_tiles_to_png_bytes(&coords, 512, scale, |rx, rz| {
+        get_tile_image(state, world, dimension, rx, rz)
+    })?;
+    Ok((bytes, format!("{safe_name}-{dimension}-map-{scale}x.png")))
 }
 
 #[cfg(test)]

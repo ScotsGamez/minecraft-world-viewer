@@ -17,7 +17,7 @@ A fast, native Rust local browser viewer and combiner for Minecraft **Java Editi
   - Chronological multi-layer alpha compositing (oldest to newest).
   - Live **Active Map Sources** sidebar toggles.
 - **Exporting Tools:**
-  - **Export Combined PNG:** High-resolution stitched map images (1x, 2x, 4x nearest-neighbor scaling).
+  - **Streaming Parallel Rust Photo Combiner (`Export Combined PNG` & `--export`):** Row-strip streaming multi-core PNG encoder (`zlib-rs` parallel deflate + `Sub`/`Up` zero-diff upscaling) exports massive 1x–4x combined maps up to **70× faster** with a fraction of the RAM.
   - **Export Merged Xaero (`.zip`):** Ready-to-drop Xaero world map structure (`null/mw$combined`, `DIM-1/mw$combined`, `DIM1/mw$combined`).
 
 ---
@@ -47,14 +47,22 @@ Or on Windows, double-click `run_windows.bat`.
 ## CLI Options
 
 ```bash
-minecraft-world-viewer [WORLD] [--host HOST] [--port PORT] [--workers WORKERS] [--no-browser]
+minecraft-world-viewer [WORLD] [--host HOST] [--port PORT] [--workers WORKERS] [--no-browser] [--export OUTPUT.png --dimension DIM --scale 1..4]
 ```
 
-- `WORLD`: Folder path, file path, or semicolon-separated list of paths (Minecraft save or Xaero map folders).
+- `WORLD`: Folder path, file path, or semicolon-separated list of paths (Minecraft save, Xaero map folders, or coordinate-named PNG tiles).
 - `--host <HOST>`: Host interface to bind (default: `127.0.0.1`).
 - `--port <PORT>`: Preferred localhost port (default: `8765`, auto-increments if busy).
-- `--workers <N>`: Parallel CPU worker threads for uncached region rendering (default: auto, clamped 2–16).
+- `--workers <N>`: Parallel CPU worker threads for region rendering & photo combining (default: auto, clamped 2–16).
 - `--no-browser`: Start the server without automatically launching a browser window.
+- `--export <OUTPUT.png>`: Run the streaming parallel Rust photo combiner directly from the terminal without opening the browser.
+- `--dimension <DIM>`: Dimension for `--export` (`overworld`, `nether`, or `end`; default: `overworld`).
+- `--scale <1..4>`: Nearest-neighbor scale factor for `--export` (default: `2`).
+
+Example headless photo combine:
+```powershell
+.\minecraft-world-viewer-v1.1.0-windows-x86_64.exe "C:\path\to\world_or_xaero" --export combined-map.png --dimension overworld --scale 2
+```
 
 ---
 

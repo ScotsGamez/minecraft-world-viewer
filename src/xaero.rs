@@ -15,11 +15,12 @@ use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::combiner::{combine_tiles_to_png_bytes, combine_tiles_to_png_writer};
 use crate::nbt::{NbtReader, NbtTag};
 use crate::state::{
     alpha_composite_at, atomic_write_bytes, encode_png_fast, expand_tilde, file_mtime_nanos,
     file_mtime_secs, normalize_path, sha1_hex, AppState, Bounds, RegionCoord, XaeroLayer,
-    XaeroSource, XaeroTileSummary,
+    XaeroSource,
 };
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
@@ -1047,14 +1048,8 @@ pub fn scan_xaero_maps(state: &AppState, paths: &[PathBuf]) -> Option<XaeroWorld
 
     let mut final_tiles_map: HashMap<(String, i32, i32), Vec<XaeroLayer>> =
         HashMap::with_capacity(tiles_map.len());
-    let mut tiles_list = Vec::with_capacity(tiles_map.len());
     for ((dim, rx, rz), src_dict) in tiles_map {
         let layers: Vec<XaeroLayer> = src_dict.into_values().collect();
-        tiles_list.push(XaeroTileSummary {
-            rx,
-            rz,
-            dimension: dim.clone(),
-        });
         final_tiles_map.insert((dim, rx, rz), layers);
     }
 
@@ -1105,7 +1100,6 @@ pub fn scan_xaero_maps(state: &AppState, paths: &[PathBuf]) -> Option<XaeroWorld
         guard.xaero_sources = sources_list.clone();
         guard.xaero_tiles_map = final_tiles_map;
         guard.xaero_enabled_sources = enabled_ids;
-        guard.xaero_tiles = tiles_list;
     }
 
     let joined_paths = paths
@@ -1130,58 +1124,74 @@ pub fn xaero_bounds(tiles: &[RegionCoord]) -> Bounds {
     crate::anvil::compute_bounds(tiles)
 }
 
+pub fn export_xaero_png_to_writer<W: std::io::Write>(
+    state: &AppState,
+    dimension: &str,
+    scale: u32,
+    out: &mut W,
+) -> Result<(u32, u32, String), String> {
+    let scale = scale.clamp(1, 4);
+    let coords: Vec<(i32, i32)> = {
+        let guard = state.world.read().expect("world lock poisoned");
+        guard
+            .xaero_tiles_map
+            .iter()
+            .filter(|((d, _, _), layers)| {
+                d == dimension
+                    && (guard.xaero_enabled_sources.is_empty()
+                        || layers
+                            .iter()
+                            .any(|l| guard.xaero_enabled_sources.contains(&l.source_id)))
+            })
+            .map(|((_, rx, rz), _)| (*rx, *rz))
+            .collect()
+    };
+    if coords.is_empty() {
+        let img = RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
+        let bytes = encode_png_fast(&img)?;
+        out.write_all(&bytes)
+            .map_err(|e| format!("PNG write error: {e}"))?;
+        return Ok((1, 1, "xaero-empty.png".to_string()));
+    }
+    let (w, h) = combine_tiles_to_png_writer(&coords, 512, scale, |rx, rz| {
+        let tile_path =
+            render_combined_xaero_tile(state, dimension, rx, rz, "combined", true).ok()?;
+        image::open(&tile_path).ok().map(|i| i.to_rgba8())
+    }, out)?;
+    Ok((w, h, format!("xaero-combined-{dimension}-map-{scale}x.png")))
+}
+
 pub fn export_xaero_png(
     state: &AppState,
     dimension: &str,
     scale: u32,
 ) -> Result<(Vec<u8>, String), String> {
     let scale = scale.clamp(1, 4);
-    let coords: Vec<RegionCoord> = {
+    let coords: Vec<(i32, i32)> = {
         let guard = state.world.read().expect("world lock poisoned");
         guard
-            .xaero_tiles
+            .xaero_tiles_map
             .iter()
-            .filter(|t| t.dimension == dimension)
-            .map(|t| RegionCoord { rx: t.rx, rz: t.rz })
+            .filter(|((d, _, _), layers)| {
+                d == dimension
+                    && (guard.xaero_enabled_sources.is_empty()
+                        || layers
+                            .iter()
+                            .any(|l| guard.xaero_enabled_sources.contains(&l.source_id)))
+            })
+            .map(|((_, rx, rz), _)| (*rx, *rz))
             .collect()
     };
     if coords.is_empty() {
         let img = RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
         return Ok((encode_png_fast(&img)?, "xaero-empty.png".to_string()));
     }
-    let bounds = xaero_bounds(&coords);
-    let tile_size = 512u32;
-
-    // Render and decode all combined Xaero tiles in parallel
-    let decoded: Vec<(i32, i32, RgbaImage)> = coords
-        .par_iter()
-        .filter_map(|c| {
-            let tile_path =
-                render_combined_xaero_tile(state, dimension, c.rx, c.rz, "combined", true).ok()?;
-            let tile = image::open(&tile_path).ok()?.to_rgba8();
-            Some((c.rx, c.rz, tile))
-        })
-        .collect();
-
-    let width = ((bounds.max_rx - bounds.min_rx + 1) as u32) * tile_size;
-    let height = ((bounds.max_rz - bounds.min_rz + 1) as u32) * tile_size;
-    let mut img = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 0]));
-
-    for (rx, rz, tile) in decoded {
-        let x = ((rx - bounds.min_rx) as u32) * tile_size;
-        let z = ((rz - bounds.min_rz) as u32) * tile_size;
-        alpha_composite_at(&mut img, &tile, x, z);
-    }
-
-    let final_img = if scale > 1 {
-        resize(&img, width * scale, height * scale, FilterType::Nearest)
-    } else {
-        img
-    };
-    Ok((
-        encode_png_fast(&final_img)?,
-        format!("xaero-combined-{dimension}-map-{scale}x.png"),
-    ))
+    let bytes = combine_tiles_to_png_bytes(&coords, 512, scale, |rx, rz| {
+        let tile_path =
+            render_combined_xaero_tile(state, dimension, rx, rz, "combined", true).ok()?;
+        image::open(&tile_path).ok().map(|i| i.to_rgba8())
+    })?;
+    Ok((bytes, format!("xaero-combined-{dimension}-map-{scale}x.png")))
 }
 
 pub fn export_merged_xaero_zip(state: &AppState) -> Result<(Vec<u8>, String), String> {

@@ -544,6 +544,7 @@ version = "1.1.0"
 dependencies = [
  "blake2",
  "clap",
+ "crc32fast",
  "flate2",
  "image",
  "open",
@@ -553,6 +554,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
+ "simd-adler32",
  "tiny_http",
  "url",
  "walkdir",
