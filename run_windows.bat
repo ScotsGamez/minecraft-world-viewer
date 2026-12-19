@@ -1,5 +1,10 @@
 @echo off
 cd /d "%~dp0"
-python -m pip install -q --disable-pip-version-check -r requirements.txt
-python app.py %*
+if exist "minecraft-world-viewer.exe" (
+    minecraft-world-viewer.exe %*
+) else if exist "target\release\minecraft-world-viewer.exe" (
+    target\release\minecraft-world-viewer.exe %*
+) else (
+    cargo run --release -- %*
+)
 pause

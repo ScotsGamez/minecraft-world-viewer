@@ -1,92 +1,64 @@
-# Minecraft Local World Viewer & Xaero Map Combiner
+# Minecraft Local World Viewer & Xaero Map Combiner (Rust Edition)
 
-A fast, local browser viewer and combiner for Minecraft **Java Edition** save folders and **Xaero's World Map** data. It runs a lightweight localhost Python server, opens your browser, renders `.mca` Anvil region files and Xaero map tiles directly, and allows merging multiple server sessions, multi-worlds, or backups into a unified map.
+A fast, native Rust local browser viewer and combiner for Minecraft **Java Edition** save folders and **Xaero's World Map** data. Compiled into a single standalone executable with multi-threaded Rayon region rendering, embedded UI assets, and zero Python runtime requirements.
 
-> **Rust Edition Available:** Prefer a fast, zero-Python native binary? Check out the [`rust` branch](https://github.com/ScotsGamez/minecraft-world-viewer/tree/rust) or download the matching `v1.1.0-rust` build from [Releases](https://github.com/ScotsGamez/minecraft-world-viewer/releases).
+> **Python Edition Available:** Looking for the original Python version? Check out the [`main` branch](https://github.com/ScotsGamez/minecraft-world-viewer/tree/main) or download the matching `v1.1.0` Python release from [Releases](https://github.com/ScotsGamez/minecraft-world-viewer/releases).
 
 ---
 
 ## Features
 
-- **Standard Minecraft Java Worlds:** Reads and renders `.mca` region files directly for Overworld, Nether, and The End.
-- **Xaero's World Map Support:** Native support for Xaero World Map folders, `.zip` archives (`region.xaero`), `.xwmc` cache files (`cache.xaero`), and rendered PNGs.
+- **Native Multi-Threaded Performance:** Built in Rust using Rayon parallel region rendering, direct binary NBT / Anvil `.mca` parsing, and fast PNG encoding.
+- **Single-Binary Portable Executable:** Frontend UI assets (`static/`) are embedded directly into the binary as fallback (while still honoring a local `static/` folder if present).
+- **Standard Minecraft Java Worlds:** Reads and renders `.mca` region files directly for Overworld, Nether, and The End (supporting both modern paletted sections and legacy block-ID sections, plus `dimensions/minecraft/...` layouts).
+- **Xaero's World Map Support:** Native binary parser for Xaero `.zip` region files (`region.xaero`), `.xwmc` cache files (`cache.xaero`), and rendered PNG/image tiles.
 - **Map Combiner & Multi-World Merging:**
   - Merge multiple Xaero map folders, multi-worlds (`mw$...`), and server exports without coordinate shifting.
-  - Multi-layer alpha compositing (chronological stacking from oldest to newest discovered layers).
-  - Live source layer toggles in the sidebar to enable/disable specific map sources on the fly.
-  - Coordinate grid alignment across dimensions.
+  - Chronological multi-layer alpha compositing (oldest to newest).
+  - Live **Active Map Sources** sidebar toggles.
 - **Exporting Tools:**
-  - **Export Combined PNG:** Render high-resolution stitched map images (1x, 2x, 4x supersampling).
-  - **Export Merged Xaero (.zip):** Bundle all active map sources into a standardized Xaero directory structure (`null/mw$combined`, `DIM-1/mw$combined`, `DIM1/mw$combined`) ready to drop into `.minecraft/xaeroworldmap/`.
-- **Interactive Controls:** Smooth pan & zoom (wheel + slider), fit-to-view, dimension switcher, region/chunk grid overlays, and chunk cache overlay.
+  - **Export Combined PNG:** High-resolution stitched map images (1x, 2x, 4x nearest-neighbor scaling).
+  - **Export Merged Xaero (`.zip`):** Ready-to-drop Xaero world map structure (`null/mw$combined`, `DIM-1/mw$combined`, `DIM1/mw$combined`).
 
 ---
 
 ## Quick Start
 
-### 1. Installation
+### Option 1: Download Prebuilt Binary (Windows)
+1. Download `minecraft-world-viewer-v1.1.0-windows-x86_64.exe` from the `v1.1.0-rust` [GitHub Release](https://github.com/ScotsGamez/minecraft-world-viewer/releases).
+2. Double-click it or run from terminal:
+```powershell
+.\minecraft-world-viewer-v1.1.0-windows-x86_64.exe "%APPDATA%\.minecraft\saves\My World"
+```
 
+### Option 2: Build from Source
+Requires [Rust](https://rustup.rs/) (1.75+):
 ```bash
-# Clone the repository
-git clone https://github.com/ScotsGamez/minecraft-world-viewer.git
+git clone -b rust https://github.com/ScotsGamez/minecraft-world-viewer.git
 cd minecraft-world-viewer
-
-# Install dependencies
-python -m pip install -r requirements.txt
+cargo build --release
+./target/release/minecraft-world-viewer "PATH_TO_YOUR_SAVE_OR_XAERO_FOLDER"
 ```
 
-### 2. Run Single World or Map
-
-```bash
-python app.py "PATH_TO_YOUR_SAVE_OR_XAERO_FOLDER"
-```
-
-Examples:
-```bash
-# Standard Minecraft save folder
-python app.py "%APPDATA%\.minecraft\saves\My World"
-
-# Modrinth / Prism profile Xaero map folder
-python app.py "/home/user/.var/app/com.modrinth.ModrinthApp/data/ModrinthApp/profiles/MyProfile/xaero/world-map/Multiplayer_server"
-```
-
-### 3. Combining Multiple Xaero Maps
-
-You can combine multiple maps in two ways:
-
-#### Option A: Via Browser UI
-1. Launch `python app.py`
-2. Click the **"Combine"** button in the top bar.
-3. Paste folder or file paths (separated by newlines or semicolons `;`) and click **"Combine & View"**.
-4. Use the **Active Map Sources** sidebar to toggle individual sub-maps or click **"Export Merged Xaero (.zip)"**.
-
-#### Option B: Via Command Line
-Pass multiple paths separated by semicolons:
-```bash
-python app.py "C:\path\to\xaero_server1;C:\path\to\xaero_server2"
-```
-Or point directly to the parent `xaero/world-map` folder to automatically discover and merge all multi-worlds and servers:
-```bash
-python app.py "/path/to/xaero/world-map"
-```
+Or on Windows, double-click `run_windows.bat`.
 
 ---
 
-## Configuration & CLI Options
+## CLI Options
 
 ```bash
-python app.py [PATHS] [--host HOST] [--port PORT] [--workers WORKERS] [--no-browser]
+minecraft-world-viewer [WORLD] [--host HOST] [--port PORT] [--workers WORKERS] [--no-browser]
 ```
 
-- `PATHS`: Folder path, file path, or semicolon-separated list of paths.
-- `--workers <N>`: Number of parallel CPU worker threads for first-time region rendering (default: auto).
-- `--port <PORT>`: HTTP port for local server (default: `8000`).
-- `--no-browser`: Start the server without automatically launching a web browser window.
+- `WORLD`: Folder path, file path, or semicolon-separated list of paths (Minecraft save or Xaero map folders).
+- `--host <HOST>`: Host interface to bind (default: `127.0.0.1`).
+- `--port <PORT>`: Preferred localhost port (default: `8765`, auto-increments if busy).
+- `--workers <N>`: Parallel CPU worker threads for uncached region rendering (default: auto, clamped 2–16).
+- `--no-browser`: Start the server without automatically launching a browser window.
 
 ---
 
-## License & Notes
+## Notes
 
 - **Java Edition only:** Designed for Minecraft Java Edition Anvil saves and Xaero's World Map format.
-- **Cache Management:** Rendered tiles are cached locally in `.tile_cache` for fast reload times. Use the "Clear cache" button in the options panel to flush and re-render.
-
+- **Cache Management:** Rendered tiles are cached locally in `.tile_cache` for instant reload times. Use **Clear cache** in the Options panel to flush and re-render.
