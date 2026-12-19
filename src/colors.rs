@@ -1,4 +1,4 @@
-//! Block, biome, and terrain shading color tables matching the Minecraft World Viewer palette.
+//! Block, biome, and terrain shading color tables with precomputed palette/biome lookup structs.
 
 use blake2::digest::{Update, VariableOutput};
 use blake2::Blake2bVar;
@@ -29,10 +29,12 @@ pub const SKIP_TOP_BLOCKS: &[&str] = &[
     "moving_piston",
 ];
 
+#[inline]
 pub fn is_air_block(name: &str) -> bool {
     AIR_BLOCKS.contains(&name)
 }
 
+#[inline]
 pub fn is_skip_top_block(name: &str) -> bool {
     SKIP_TOP_BLOCKS.contains(&name)
 }
@@ -134,6 +136,7 @@ const COLOR_RULES: &[(&str, [u8; 3])] = &[
     ("sea_lantern", [172, 199, 190]),
 ];
 
+#[inline]
 pub fn old_id_color(block_id: u16) -> [u8; 3] {
     match block_id {
         1 => [124, 124, 124],
@@ -222,18 +225,140 @@ const BIOME_WATER_COLORS: &[(&str, [u8; 3])] = &[
     ("ocean", [63, 118, 228]),
 ];
 
-pub fn shade(color: [u8; 3], y: i32, relief: f64) -> [u8; 3] {
-    let clamped_y = (y + 64).clamp(0, 320) as f64;
-    let factor = (0.82 + clamped_y / 1300.0 + relief).clamp(0.55, 1.35);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TintKind {
+    None,
+    Water,
+    Grass,
+    Foliage,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PrecomputedBlock {
+    pub color: [u8; 3],
+    pub alpha: u8,
+    pub tint: TintKind,
+    pub skip: bool,
+}
+
+impl PrecomputedBlock {
+    pub fn from_name(name: &str) -> Self {
+        if is_skip_top_block(name) {
+            return Self {
+                color: [0, 0, 0],
+                alpha: 0,
+                tint: TintKind::None,
+                skip: true,
+            };
+        }
+        let n = name.split_once(':').map(|(_, rest)| rest).unwrap_or(name);
+        let color = block_color_stripped(n);
+        let alpha = if n.contains("water") {
+            175
+        } else if n.contains("glass") || n.contains("ice") {
+            210
+        } else {
+            255
+        };
+        let tint = if n.contains("water") {
+            TintKind::Water
+        } else if n.contains("grass_block")
+            || matches!(
+                n,
+                "grass" | "short_grass" | "fern" | "tall_grass" | "large_fern" | "vine"
+            )
+        {
+            TintKind::Grass
+        } else if n.contains("leaves") && !n.contains("spruce") && !n.contains("birch") {
+            TintKind::Foliage
+        } else {
+            TintKind::None
+        };
+        Self {
+            color,
+            alpha,
+            tint,
+            skip: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PrecomputedBiome {
+    pub grass: [u8; 3],
+    pub foliage: [u8; 3],
+    pub water: Option<[u8; 3]>,
+}
+
+impl PrecomputedBiome {
+    pub const PLAINS: Self = Self {
+        grass: [145, 189, 89],
+        foliage: [119, 171, 47],
+        water: None,
+    };
+
+    pub fn from_name(biome: &str) -> Self {
+        if biome.is_empty() {
+            return Self::PLAINS;
+        }
+        let b = biome.split_once(':').map(|(_, rest)| rest).unwrap_or(biome);
+        let grass = biome_match_stripped(b, BIOME_GRASS_COLORS).unwrap_or([145, 189, 89]);
+        let foliage = biome_match_stripped(b, BIOME_FOLIAGE_COLORS).unwrap_or([119, 171, 47]);
+        let water = biome_match_stripped(b, BIOME_WATER_COLORS);
+        Self {
+            grass,
+            foliage,
+            water,
+        }
+    }
+}
+
+#[inline]
+fn biome_match_stripped(b: &str, rules: &[(&str, [u8; 3])]) -> Option<[u8; 3]> {
+    for &(needle, color) in rules {
+        if b.contains(needle) {
+            return Some(color);
+        }
+    }
+    None
+}
+
+#[inline]
+fn blend_color_f32(a: [u8; 3], b: [u8; 3], amount: f32) -> [u8; 3] {
+    let inv = 1.0 - amount;
     [
-        ((color[0] as f64 * factor) as i32).clamp(0, 255) as u8,
-        ((color[1] as f64 * factor) as i32).clamp(0, 255) as u8,
-        ((color[2] as f64 * factor) as i32).clamp(0, 255) as u8,
+        ((a[0] as f32 * inv + b[0] as f32 * amount) as i32).clamp(0, 255) as u8,
+        ((a[1] as f32 * inv + b[1] as f32 * amount) as i32).clamp(0, 255) as u8,
+        ((a[2] as f32 * inv + b[2] as f32 * amount) as i32).clamp(0, 255) as u8,
     ]
 }
 
-pub fn block_color(name: &str) -> [u8; 3] {
-    let n = name.split_once(':').map(|(_, rest)| rest).unwrap_or(name);
+#[inline]
+pub fn apply_precomputed_tint(block: PrecomputedBlock, biome: PrecomputedBiome) -> [u8; 4] {
+    let rgb = match block.tint {
+        TintKind::None => block.color,
+        TintKind::Water => match biome.water {
+            Some(w) => blend_color_f32(block.color, w, 0.42),
+            None => block.color,
+        },
+        TintKind::Grass => blend_color_f32(block.color, biome.grass, 0.48),
+        TintKind::Foliage => blend_color_f32(block.color, biome.foliage, 0.45),
+    };
+    [rgb[0], rgb[1], rgb[2], block.alpha]
+}
+
+#[inline]
+pub fn shade(color: [u8; 3], y: i32, relief: f32) -> [u8; 3] {
+    let clamped_y = (y + 64).clamp(0, 320) as f32;
+    let factor = (0.82 + clamped_y * (1.0 / 1300.0) + relief).clamp(0.55, 1.35);
+    [
+        ((color[0] as f32 * factor) as i32).clamp(0, 255) as u8,
+        ((color[1] as f32 * factor) as i32).clamp(0, 255) as u8,
+        ((color[2] as f32 * factor) as i32).clamp(0, 255) as u8,
+    ]
+}
+
+fn block_color_stripped(n: &str) -> [u8; 3] {
     for &(needle, color) in COLOR_RULES {
         if n.contains(needle) {
             return color;
@@ -248,56 +373,27 @@ pub fn block_color(name: &str) -> [u8; 3] {
     [80 + h[0] / 3, 80 + h[1] / 3, 80 + h[2] / 3]
 }
 
-fn biome_match_color(biome: &str, rules: &[(&str, [u8; 3])], fallback: [u8; 3]) -> [u8; 3] {
-    let b = biome.split_once(':').map(|(_, rest)| rest).unwrap_or(biome);
-    for &(needle, color) in rules {
-        if b.contains(needle) {
-            return color;
-        }
-    }
-    fallback
+#[allow(dead_code)]
+pub fn block_color(name: &str) -> [u8; 3] {
+    let n = name.split_once(':').map(|(_, rest)| rest).unwrap_or(name);
+    block_color_stripped(n)
 }
 
-fn blend_color(a: [u8; 3], b: [u8; 3], amount: f64) -> [u8; 3] {
-    let inv = 1.0 - amount;
-    [
-        ((a[0] as f64 * inv + b[0] as f64 * amount) as i32).clamp(0, 255) as u8,
-        ((a[1] as f64 * inv + b[1] as f64 * amount) as i32).clamp(0, 255) as u8,
-        ((a[2] as f64 * inv + b[2] as f64 * amount) as i32).clamp(0, 255) as u8,
-    ]
-}
-
+#[inline]
 pub fn biome_tinted_color(block_name: &str, base: [u8; 3], biome: &str) -> [u8; 3] {
-    let n = block_name
-        .split_once(':')
-        .map(|(_, rest)| rest)
-        .unwrap_or(block_name);
     if biome.is_empty() {
         return base;
     }
-    if n.contains("water") {
-        let tint = biome_match_color(biome, BIOME_WATER_COLORS, base);
-        return blend_color(base, tint, 0.42);
-    }
-    if n.contains("grass_block")
-        || matches!(
-            n,
-            "grass" | "short_grass" | "fern" | "tall_grass" | "large_fern" | "vine"
-        )
-    {
-        let tint = biome_match_color(biome, BIOME_GRASS_COLORS, [145, 189, 89]);
-        return blend_color(base, tint, 0.48);
-    }
-    if n.contains("leaves") {
-        if n.contains("spruce") || n.contains("birch") {
-            return base;
-        }
-        let tint = biome_match_color(biome, BIOME_FOLIAGE_COLORS, [119, 171, 47]);
-        return blend_color(base, tint, 0.45);
-    }
-    base
+    let pb = PrecomputedBlock {
+        color: base,
+        ..PrecomputedBlock::from_name(block_name)
+    };
+    let bi = PrecomputedBiome::from_name(biome);
+    let rgba = apply_precomputed_tint(pb, bi);
+    [rgba[0], rgba[1], rgba[2]]
 }
 
+#[inline]
 pub fn block_alpha(block_name: &str) -> u8 {
     let n = block_name
         .split_once(':')
@@ -312,7 +408,8 @@ pub fn block_alpha(block_name: &str) -> u8 {
     255
 }
 
-pub fn hillshade_relief(heights: &[i32], x: usize, z: usize) -> f64 {
+#[inline]
+pub fn hillshade_relief(heights: &[i32], x: usize, z: usize) -> f32 {
     let i = z * 512 + x;
     let h = heights[i];
     if h <= -9999 {
@@ -338,7 +435,7 @@ pub fn hillshade_relief(heights: &[i32], x: usize, z: usize) -> f64 {
     } else {
         h
     };
-    let relief = ((west - east) + (north - south)) as f64 * 0.035;
+    let relief = ((west - east) + (north - south)) as f32 * 0.035;
     relief.clamp(-0.28, 0.28)
 }
 

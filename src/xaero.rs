@@ -4,9 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use image::imageops::{resize, FilterType};
 use image::{Rgba, RgbaImage};
+use rayon::prelude::*;
 use regex::Regex;
 use serde::Serialize;
 use walkdir::WalkDir;
@@ -22,6 +24,9 @@ use crate::state::{
 
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 
+static COORD_END_RE: OnceLock<Regex> = OnceLock::new();
+static COORD_NUM_RE: OnceLock<Regex> = OnceLock::new();
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct XaeroWorldInfo {
@@ -36,16 +41,15 @@ pub struct XaeroWorldInfo {
     pub total_regions: usize,
 }
 
+#[inline]
 fn is_image_ext(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| {
-            let lower = e.to_ascii_lowercase();
-            IMAGE_EXTS.contains(&lower.as_str())
-        })
+        .map(|e| IMAGE_EXTS.iter().any(|&ext| e.eq_ignore_ascii_case(ext)))
         .unwrap_or(false)
 }
 
+#[inline]
 fn ext_lower(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
@@ -128,13 +132,13 @@ pub fn prepared_xaero_path(cache_root: &Path, path: &Path) -> PathBuf {
 
 pub fn coordinate_from_path(path: &Path) -> Option<(i32, i32)> {
     let stem = path.file_stem()?.to_string_lossy();
-    let end_re = Regex::new(r"(-?\d+)[_.,\s](-?\d+)$").expect("valid coord regex");
+    let end_re = COORD_END_RE.get_or_init(|| Regex::new(r"(-?\d+)[_.,\s](-?\d+)$").expect("valid coord regex"));
     if let Some(caps) = end_re.captures(&stem) {
         if let (Ok(x), Ok(z)) = (caps[1].parse::<i32>(), caps[2].parse::<i32>()) {
             return Some((x, z));
         }
     }
-    let num_re = Regex::new(r"-?\d+").expect("valid num regex");
+    let num_re = COORD_NUM_RE.get_or_init(|| Regex::new(r"-?\d+").expect("valid num regex"));
     let nums: Vec<i32> = num_re
         .find_iter(&stem)
         .filter_map(|m| m.as_str().parse::<i32>().ok())
@@ -230,6 +234,7 @@ pub fn extract_source_info(path: &Path, root_path: &Path) -> (String, String, St
     (source_id, name, parent_str)
 }
 
+#[inline]
 fn read_be_i32(data: &[u8], pos: usize) -> Result<(i32, usize), String> {
     if pos + 4 > data.len() {
         return Err("Unexpected end of Xaero data".to_string());
@@ -238,6 +243,7 @@ fn read_be_i32(data: &[u8], pos: usize) -> Result<(i32, usize), String> {
     Ok((v, pos + 4))
 }
 
+#[inline]
 fn read_be_u32(data: &[u8], pos: usize) -> Result<(u32, usize), String> {
     if pos + 4 > data.len() {
         return Err("Unexpected end of Xaero data".to_string());
@@ -246,6 +252,7 @@ fn read_be_u32(data: &[u8], pos: usize) -> Result<(u32, usize), String> {
     Ok((v, pos + 4))
 }
 
+#[inline]
 fn read_be_u16(data: &[u8], pos: usize) -> Result<(u16, usize), String> {
     if pos + 2 > data.len() {
         return Err("Unexpected end of Xaero data".to_string());
@@ -306,13 +313,13 @@ fn skip_xaero_biome_index_storage(data: &[u8], mut pos: usize, major: u32) -> Re
     Ok(pos)
 }
 
-fn read_java_utf(data: &[u8], pos: usize) -> Result<(String, usize), String> {
+fn read_java_utf_lower(data: &[u8], pos: usize) -> Result<(String, usize), String> {
     let (size, next) = read_be_u16(data, pos)?;
     let end = next + size as usize;
     if end > data.len() {
         return Err("Unexpected end of Xaero UTF payload".to_string());
     }
-    let s = String::from_utf8_lossy(&data[next..end]).into_owned();
+    let s = String::from_utf8_lossy(&data[next..end]).to_ascii_lowercase();
     Ok((s, end))
 }
 
@@ -326,20 +333,26 @@ fn read_xaero_nbt(data: &[u8], pos: usize) -> Result<(HashMap<String, NbtTag>, u
     Ok((map, pos + reader.pos))
 }
 
-fn xaero_grade_surface_colors(img: &mut RgbaImage) {
-    for p in img.pixels_mut() {
-        let [r, g, b, _a] = p.0;
-        if g >= 45 && (g as i32) >= (r as i32) + 8 && (b as i32) > (r as i32) + 10 && (b as i32) <= (g as i32) + 18 {
-            p.0[1] = ((g as f64 * 1.08) as i32).min(255) as u8;
-            p.0[2] = b.min((g as f64 * 0.68) as u8);
+#[inline]
+fn xaero_grade_surface_colors_raw(raw: &mut [u8]) {
+    for px in raw.chunks_exact_mut(4) {
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
+        if g >= 45
+            && (g as i32) >= (r as i32) + 8
+            && (b as i32) > (r as i32) + 10
+            && (b as i32) <= (g as i32) + 18
+        {
+            px[1] = ((g as f32 * 1.08) as i32).min(255) as u8;
+            px[2] = b.min((g as f32 * 0.68) as u8);
         }
     }
 }
 
-fn xaero_block_color(name: &str, biome: Option<&str>, overlays: &[String]) -> [u8; 4] {
-    let lname = name.to_ascii_lowercase();
-    let lbiome = biome.unwrap_or("").to_ascii_lowercase();
-    if overlays.iter().any(|o| o.to_ascii_lowercase().contains("water")) || lname.contains("water") {
+#[inline]
+fn xaero_block_color_lower(lname: &str, lbiome: &str, has_water_overlay: bool) -> [u8; 4] {
+    if has_water_overlay || lname.contains("water") {
         return [48, 91, 148, 255];
     }
     if lname.contains("lava") {
@@ -357,7 +370,11 @@ fn xaero_block_color(name: &str, biome: Option<&str>, overlays: &[String]) -> [u
     if lname.contains("terracotta") || lbiome.contains("badlands") {
         return [177, 100, 59, 255];
     }
-    if lname.contains("stone") || lname.contains("deepslate") || lname.contains("andesite") || lname.contains("tuff") {
+    if lname.contains("stone")
+        || lname.contains("deepslate")
+        || lname.contains("andesite")
+        || lname.contains("tuff")
+    {
         return [104, 108, 105, 255];
     }
     if lname.contains("gravel") || lname.contains("clay") {
@@ -399,39 +416,32 @@ fn xaero_color_patch(raw: &[u8]) -> Result<RgbaImage, String> {
     if raw.len() != 64 * 64 * 4 {
         return Err("Unsupported Xaero texture size".to_string());
     }
-    let mut img = RgbaImage::new(64, 64);
-    for y in 0..64u32 {
-        for x in 0..64u32 {
-            let i = ((y * 64 + x) * 4) as usize;
-            // Xaero stores ARGB bytes -> convert to (R, G, B, 255)
-            let r = raw[i + 1];
-            let g = raw[i + 2];
-            let b = raw[i + 3];
-            img.put_pixel(x, y, Rgba([r, g, b, 255]));
-        }
+    let mut out = vec![0u8; 64 * 64 * 4];
+    for (dst, src) in out.chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+        dst[0] = src[1];
+        dst[1] = src[2];
+        dst[2] = src[3];
+        dst[3] = 255;
     }
-    xaero_grade_surface_colors(&mut img);
-    Ok(img)
+    xaero_grade_surface_colors_raw(&mut out);
+    Ok(RgbaImage::from_raw(64, 64, out).expect("64x64 RGBA patch"))
 }
 
+/// Skips an overlay entry and returns whether it is a water overlay (zero allocations).
 fn skip_xaero_overlay(
     data: &[u8],
     pos: usize,
     major: u32,
     old_biome_format: bool,
-) -> Result<(usize, Option<String>), String> {
+) -> Result<(usize, bool), String> {
     let (params, mut pos) = read_be_i32(data, pos)?;
-    let mut name = if (params & 1) == 0 {
-        Some("minecraft:water".to_string())
-    } else {
-        None
-    };
+    let mut is_water = (params & 1) == 0;
     if (params & 1) != 0 {
         if (params & 1024) != 0 {
             let (tag, next) = read_xaero_nbt(data, pos)?;
             pos = next;
             if let Some(s) = tag.get("Name").and_then(NbtTag::as_str) {
-                name = Some(s.to_string());
+                is_water = s.to_ascii_lowercase().contains("water");
             }
         } else {
             let (_, next) = read_be_i32(data, pos)?;
@@ -451,7 +461,7 @@ fn skip_xaero_overlay(
         let (_, next) = read_be_i32(data, pos)?;
         pos = next;
     }
-    Ok((pos, name))
+    Ok((pos, is_water))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -464,7 +474,7 @@ fn parse_xaero_region_pixel(
     compatibility_biomes: bool,
     block_palette: &mut Vec<String>,
     biome_palette: &mut Vec<String>,
-) -> Result<(usize, Option<(String, Option<String>, Vec<String>)>), String> {
+) -> Result<(usize, Option<[u8; 4]>), String> {
     let params = match first_params {
         Some(p) => p,
         None => {
@@ -476,22 +486,23 @@ fn parse_xaero_region_pixel(
     if params == -1 {
         return Ok((pos, None));
     }
-    let mut block_name = "minecraft:grass_block".to_string();
+    let mut block_idx: Option<usize> = None;
     if (params & 1) != 0 {
         if (params & 2_097_152) != 0 {
             let (tag, next) = read_xaero_nbt(data, pos)?;
             pos = next;
-            block_name = tag
+            let bname = tag
                 .get("Name")
                 .and_then(NbtTag::as_str)
                 .unwrap_or("minecraft:stone")
-                .to_string();
-            block_palette.push(block_name.clone());
+                .to_ascii_lowercase();
+            block_idx = Some(block_palette.len());
+            block_palette.push(bname);
         } else {
             let (palette_index, next) = read_be_i32(data, pos)?;
             pos = next;
             if palette_index >= 0 && (palette_index as usize) < block_palette.len() {
-                block_name = block_palette[palette_index as usize].clone();
+                block_idx = Some(palette_index as usize);
             }
         }
     }
@@ -502,7 +513,7 @@ fn parse_xaero_region_pixel(
         pos += 1;
     }
     let old_biome_format = major < 5 || (minor <= 2 && !compatibility_biomes);
-    let mut overlays = Vec::new();
+    let mut has_water_overlay = false;
     if (params & 2) != 0 {
         if pos >= data.len() {
             return Err("Unexpected end of Xaero overlay count".to_string());
@@ -510,11 +521,9 @@ fn parse_xaero_region_pixel(
         let overlay_count = data[pos];
         pos += 1;
         for _ in 0..overlay_count {
-            let (next, overlay_name) = skip_xaero_overlay(data, pos, major, old_biome_format)?;
+            let (next, is_water) = skip_xaero_overlay(data, pos, major, old_biome_format)?;
             pos = next;
-            if let Some(n) = overlay_name {
-                overlays.push(n);
-            }
+            has_water_overlay |= is_water;
         }
     }
     let overlay_biome_type = if old_biome_format { (params >> 2) & 3 } else { 0 };
@@ -522,7 +531,7 @@ fn parse_xaero_region_pixel(
         let (_, next) = read_be_i32(data, pos)?;
         pos = next;
     }
-    let mut biome_name: Option<String> = None;
+    let mut biome_idx: Option<usize> = None;
     if overlay_biome_type != 0 || (params & 1_048_576) != 0 {
         if major < 4 {
             if pos >= data.len() {
@@ -539,59 +548,72 @@ fn parse_xaero_region_pixel(
                 let (_, next) = read_be_i32(data, pos)?;
                 pos = next;
             } else {
-                let (bname, next) = read_java_utf(data, pos)?;
+                let (bname, next) = read_java_utf_lower(data, pos)?;
                 pos = next;
-                biome_palette.push(bname.clone());
-                biome_name = Some(bname);
+                biome_idx = Some(biome_palette.len());
+                biome_palette.push(bname);
             }
         } else {
-            let (biome_index, next) = read_be_i32(data, pos)?;
+            let (bi, next) = read_be_i32(data, pos)?;
             pos = next;
-            if biome_index >= 0 && (biome_index as usize) < biome_palette.len() {
-                biome_name = Some(biome_palette[biome_index as usize].clone());
+            if bi >= 0 && (bi as usize) < biome_palette.len() {
+                biome_idx = Some(bi as usize);
             }
         }
     }
     if major == 2 && (params & 16) != 0 {
         pos += 1;
     }
-    Ok((pos, Some((block_name, biome_name, overlays))))
+
+    let bname = block_idx
+        .map(|i| block_palette[i].as_str())
+        .unwrap_or("minecraft:grass_block");
+    let biome = biome_idx.map(|i| biome_palette[i].as_str()).unwrap_or("");
+    Ok((pos, Some(xaero_block_color_lower(bname, biome, has_water_overlay))))
 }
 
-fn shade_xaero_fallback(src: &RgbaImage) -> RgbaImage {
-    let (width, height) = src.dimensions();
-    let mut out = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 0]));
-    for z in 0..height {
-        for x in 0..width {
-            let [r, g, b, a] = src.get_pixel(x, z).0;
-            if a == 0 {
-                continue;
+fn shade_xaero_fallback_raw(src: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut out = vec![0u8; width * height * 4];
+    let stride = width * 4;
+
+    out.par_chunks_exact_mut(stride)
+        .enumerate()
+        .for_each(|(z, row_out)| {
+            let row = z * stride;
+            let up_row = if z > 0 { (z - 1) * stride } else { row };
+            let down_row = if z + 1 < height { (z + 1) * stride } else { row };
+            for x in 0..width {
+                let off = row + x * 4;
+                let a = src[off + 3];
+                if a == 0 {
+                    continue;
+                }
+                let r = src[off] as f32;
+                let g = src[off + 1] as f32;
+                let b = src[off + 2] as f32;
+
+                let loff = if x > 0 { off - 4 } else { off };
+                let roff = if x + 1 < width { off + 4 } else { off };
+                let uoff = up_row + x * 4;
+                let doff = down_row + x * 4;
+
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                let lu = 0.299 * src[uoff] as f32 + 0.587 * src[uoff + 1] as f32 + 0.114 * src[uoff + 2] as f32;
+                let ll = 0.299 * src[loff] as f32 + 0.587 * src[loff + 1] as f32 + 0.114 * src[loff + 2] as f32;
+                let lr = 0.299 * src[roff] as f32 + 0.587 * src[roff + 1] as f32 + 0.114 * src[roff + 2] as f32;
+                let ld = 0.299 * src[doff] as f32 + 0.587 * src[doff + 1] as f32 + 0.114 * src[doff + 2] as f32;
+
+                let edge = (((lum - lu).abs() + (lum - ll).abs() + (lum - lr).abs() + (lum - ld).abs()) * 0.08).min(28.0);
+                let directional = ((lu + ll - lr - ld) * 0.045).clamp(-18.0, 18.0);
+                let factor = (1.0 + (directional - edge * 0.35) * 0.01).clamp(0.72, 1.18);
+
+                let dout = x * 4;
+                row_out[dout] = ((r * factor) as i32).clamp(0, 255) as u8;
+                row_out[dout + 1] = ((g * factor) as i32).clamp(0, 255) as u8;
+                row_out[dout + 2] = ((b * factor) as i32).clamp(0, 255) as u8;
+                row_out[dout + 3] = a;
             }
-            let left = if x > 0 { src.get_pixel(x - 1, z).0 } else { [r, g, b, a] };
-            let up = if z > 0 { src.get_pixel(x, z - 1).0 } else { [r, g, b, a] };
-            let right = if x + 1 < width { src.get_pixel(x + 1, z).0 } else { [r, g, b, a] };
-            let down = if z + 1 < height { src.get_pixel(x, z + 1).0 } else { [r, g, b, a] };
-            let lum = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
-            let lu = 0.299 * up[0] as f64 + 0.587 * up[1] as f64 + 0.114 * up[2] as f64;
-            let ll = 0.299 * left[0] as f64 + 0.587 * left[1] as f64 + 0.114 * left[2] as f64;
-            let lr = 0.299 * right[0] as f64 + 0.587 * right[1] as f64 + 0.114 * right[2] as f64;
-            let ld = 0.299 * down[0] as f64 + 0.587 * down[1] as f64 + 0.114 * down[2] as f64;
-            let edge = ((lum - lu).abs() + (lum - ll).abs() + (lum - lr).abs() + (lum - ld).abs()) * 0.08;
-            let edge = edge.min(28.0);
-            let directional = ((lu + ll - lr - ld) * 0.045).clamp(-18.0, 18.0);
-            let factor = (1.0 + (directional - edge * 0.35) / 100.0).clamp(0.72, 1.18);
-            out.put_pixel(
-                x,
-                z,
-                Rgba([
-                    ((r as f64 * factor) as i32).clamp(0, 255) as u8,
-                    ((g as f64 * factor) as i32).clamp(0, 255) as u8,
-                    ((b as f64 * factor) as i32).clamp(0, 255) as u8,
-                    a,
-                ]),
-            );
-        }
-    }
+        });
     out
 }
 
@@ -601,7 +623,7 @@ pub fn render_xaero_region_tile(path: &Path, shade: bool) -> Result<RgbaImage, S
     let mut entry = archive
         .by_name("region.xaero")
         .map_err(|e| format!("Missing region.xaero: {e}"))?;
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(entry.size() as usize);
     entry
         .read_to_end(&mut data)
         .map_err(|e| format!("Failed to read region.xaero: {e}"))?;
@@ -624,9 +646,9 @@ pub fn render_xaero_region_tile(path: &Path, shade: bool) -> Result<RgbaImage, S
         pos += 1;
     }
 
-    let mut tile = RgbaImage::from_pixel(512, 512, Rgba([0, 0, 0, 0]));
-    let mut block_palette = Vec::new();
-    let mut biome_palette = Vec::new();
+    let mut raw = vec![0u8; 512 * 512 * 4];
+    let mut block_palette = Vec::with_capacity(256);
+    let mut biome_palette = Vec::with_capacity(64);
 
     while pos < data.len() {
         let chunk_id = data[pos];
@@ -634,20 +656,22 @@ pub fn render_xaero_region_tile(path: &Path, shade: bool) -> Result<RgbaImage, S
         if chunk_id == 0xFF {
             break;
         }
-        let chunk_x = (chunk_id >> 4) as u32;
-        let chunk_z = (chunk_id & 0x0F) as u32;
+        let chunk_x = (chunk_id >> 4) as usize;
+        let chunk_z = (chunk_id & 0x0F) as usize;
         if chunk_x >= 8 || chunk_z >= 8 {
             break;
         }
-        for tile_x in 0..4u32 {
-            for tile_z in 0..4u32 {
+        for tile_x in 0..4usize {
+            for tile_z in 0..4usize {
                 let (first_params, next) = read_be_i32(&data, pos)?;
                 pos = next;
                 if first_params == -1 {
                     continue;
                 }
-                for local_x in 0..16u32 {
-                    for local_z in 0..16u32 {
+                let base_x = chunk_x * 64 + tile_x * 16;
+                let base_z = chunk_z * 64 + tile_z * 16;
+                for local_x in 0..16usize {
+                    for local_z in 0..16usize {
                         let (next, pixel) = parse_xaero_region_pixel(
                             &data,
                             pos,
@@ -663,14 +687,9 @@ pub fn render_xaero_region_tile(path: &Path, shade: bool) -> Result<RgbaImage, S
                             &mut biome_palette,
                         )?;
                         pos = next;
-                        if let Some((block_name, biome_name, overlays)) = pixel {
-                            let x = chunk_x * 64 + tile_x * 16 + local_x;
-                            let z = chunk_z * 64 + tile_z * 16 + local_z;
-                            tile.put_pixel(
-                                x,
-                                z,
-                                Rgba(xaero_block_color(&block_name, biome_name.as_deref(), &overlays)),
-                            );
+                        if let Some(rgba) = pixel {
+                            let off = ((base_z + local_z) * 512 + (base_x + local_x)) * 4;
+                            raw[off..off + 4].copy_from_slice(&rgba);
                         }
                     }
                 }
@@ -687,12 +706,13 @@ pub fn render_xaero_region_tile(path: &Path, shade: bool) -> Result<RgbaImage, S
         }
     }
 
-    xaero_grade_surface_colors(&mut tile);
-    if shade {
-        Ok(shade_xaero_fallback(&tile))
+    xaero_grade_surface_colors_raw(&mut raw);
+    let final_raw = if shade {
+        shade_xaero_fallback_raw(&raw, 512, 512)
     } else {
-        Ok(tile)
-    }
+        raw
+    };
+    Ok(RgbaImage::from_raw(512, 512, final_raw).expect("512x512 Xaero tile"))
 }
 
 pub fn render_xaero_xwmc_tile(path: &Path) -> Result<RgbaImage, String> {
@@ -701,7 +721,7 @@ pub fn render_xaero_xwmc_tile(path: &Path) -> Result<RgbaImage, String> {
     let mut entry = archive
         .by_name("cache.xaero")
         .map_err(|e| format!("Missing cache.xaero: {e}"))?;
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(entry.size() as usize);
     entry
         .read_to_end(&mut data)
         .map_err(|e| format!("Failed to read cache.xaero: {e}"))?;
@@ -710,15 +730,10 @@ pub fn render_xaero_xwmc_tile(path: &Path) -> Result<RgbaImage, String> {
     let major = version & 0xFFFF;
     let minor = version >> 16;
 
-    let mut sentinel: Option<usize> = None;
     let limit = data.len().min(4096);
-    for i in 24..limit {
-        if data[i] == 0xFF {
-            sentinel = Some(i);
-            break;
-        }
-    }
-    let sentinel = sentinel.ok_or_else(|| "No Xaero cache header marker found".to_string())?;
+    let sentinel = (24..limit)
+        .find(|&i| data[i] == 0xFF)
+        .ok_or_else(|| "No Xaero cache header marker found".to_string())?;
     let mut pos = skip_xaero_biome_palette(&data, sentinel + 1).unwrap_or(sentinel + 5);
 
     let mut tile = RgbaImage::from_pixel(512, 512, Rgba([0, 0, 0, 0]));
@@ -839,13 +854,12 @@ pub fn render_combined_xaero_tile(
         return transparent_xaero_tile_path(&state.cache_root);
     }
 
-    let mut key_parts = vec![
-        format!("xwmc-v8-{mode}-shade-{}", i32::from(shade)),
-        format!("dim-{dimension}:{rx},{rz}"),
-    ];
+    let mut key_parts = Vec::with_capacity(layers.len() + 2);
+    key_parts.push(format!("xwmc-v8-{mode}-shade-{}", i32::from(shade)));
+    key_parts.push(format!("dim-{dimension}:{rx},{rz}"));
     let mut newest_source = 0.0f64;
     let mut by_id = layers.clone();
-    by_id.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+    by_id.sort_unstable_by(|a, b| a.source_id.cmp(&b.source_id));
     for l in &by_id {
         newest_source = newest_source.max(l.mtime);
         key_parts.push(format!(
@@ -869,7 +883,7 @@ pub fn render_combined_xaero_tile(
 
     let mut composite = RgbaImage::from_pixel(512, 512, Rgba([0, 0, 0, 0]));
     let mut sorted_layers = layers;
-    sorted_layers.sort_by(|a, b| {
+    sorted_layers.sort_unstable_by(|a, b| {
         a.mtime
             .partial_cmp(&b.mtime)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -932,6 +946,62 @@ pub fn scan_xaero_maps(state: &AppState, paths: &[PathBuf]) -> Option<XaeroWorld
         return None;
     }
 
+    // Parallel metadata extraction across discovered files
+    struct ScannedFile {
+        path: PathBuf,
+        dim: String,
+        rx: i32,
+        rz: i32,
+        source_id: String,
+        source_name: String,
+        source_folder: String,
+        mtime: f64,
+        kind: u8, // 0=image, 1=xwmc, 2=zip
+    }
+
+    let scanned: Vec<ScannedFile> = raw_files
+        .par_iter()
+        .filter_map(|(f, root)| {
+            let has_caves = f
+                .components()
+                .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("caves"));
+            if has_caves {
+                return None;
+            }
+            let kind = if is_image_ext(f) {
+                0u8
+            } else {
+                let ext = ext_lower(f);
+                if ext == "xwmc" {
+                    1u8
+                } else if ext == "zip" {
+                    2u8
+                } else {
+                    return None;
+                }
+            };
+            let (rx, rz) = coordinate_from_path(f)?;
+            let dim = xaero_dimension_from_path(f);
+            let (source_id, source_name, source_folder) = extract_source_info(f, root);
+            let mtime = file_mtime_secs(f);
+            Some(ScannedFile {
+                path: f.clone(),
+                dim,
+                rx,
+                rz,
+                source_id,
+                source_name,
+                source_folder,
+                mtime,
+                kind,
+            })
+        })
+        .collect();
+
+    if scanned.is_empty() {
+        return None;
+    }
+
     struct SourceAcc {
         id: String,
         name: String,
@@ -943,65 +1013,41 @@ pub fn scan_xaero_maps(state: &AppState, paths: &[PathBuf]) -> Option<XaeroWorld
     let mut source_catalog: HashMap<String, SourceAcc> = HashMap::new();
     let mut tiles_map: HashMap<(String, i32, i32), HashMap<String, XaeroLayer>> = HashMap::new();
 
-    for (f, root) in raw_files {
-        let has_caves = f
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("caves"));
-        if has_caves {
-            continue;
-        }
-        let ext = ext_lower(&f);
-        let is_img = is_image_ext(&f);
-        if !is_img && ext != "xwmc" && ext != "zip" {
-            continue;
-        }
-        let (rx, rz) = match coordinate_from_path(&f) {
-            Some(c) => c,
-            None => continue,
-        };
-        let dim = xaero_dimension_from_path(&f);
-        let (source_id, source_name, source_folder) = extract_source_info(&f, &root);
-
-        let entry = source_catalog.entry(source_id.clone()).or_insert_with(|| SourceAcc {
-            id: source_id.clone(),
-            name: source_name.clone(),
-            path: source_folder,
+    for sf in scanned {
+        let entry = source_catalog.entry(sf.source_id.clone()).or_insert_with(|| SourceAcc {
+            id: sf.source_id.clone(),
+            name: sf.source_name.clone(),
+            path: sf.source_folder,
             regions: HashSet::new(),
             dimensions: HashSet::new(),
         });
-        entry.regions.insert((dim.clone(), rx, rz));
-        entry.dimensions.insert(dim.clone());
+        entry.regions.insert((sf.dim.clone(), sf.rx, sf.rz));
+        entry.dimensions.insert(sf.dim.clone());
 
-        let mtime = file_mtime_secs(&f);
-        let key = (dim.clone(), rx, rz);
+        let key = (sf.dim.clone(), sf.rx, sf.rz);
         let src_map = tiles_map.entry(key).or_default();
-        let layer = src_map.entry(source_id.clone()).or_insert_with(|| XaeroLayer {
-            source_id: source_id.clone(),
-            source_name: source_name.clone(),
-            mtime,
-            dimension: dim.clone(),
-            rx,
-            rz,
+        let layer = src_map.entry(sf.source_id.clone()).or_insert_with(|| XaeroLayer {
+            source_id: sf.source_id.clone(),
+            source_name: sf.source_name.clone(),
+            mtime: sf.mtime,
+            dimension: sf.dim.clone(),
+            rx: sf.rx,
+            rz: sf.rz,
             image: None,
             xwmc: None,
             zip: None,
         });
-        layer.mtime = layer.mtime.max(mtime);
-        if is_img {
-            layer.image = Some(f);
-        } else if ext == "xwmc" {
-            layer.xwmc = Some(f);
-        } else if ext == "zip" {
-            layer.zip = Some(f);
+        layer.mtime = layer.mtime.max(sf.mtime);
+        match sf.kind {
+            0 => layer.image = Some(sf.path),
+            1 => layer.xwmc = Some(sf.path),
+            _ => layer.zip = Some(sf.path),
         }
     }
 
-    if tiles_map.is_empty() {
-        return None;
-    }
-
-    let mut final_tiles_map: HashMap<(String, i32, i32), Vec<XaeroLayer>> = HashMap::new();
-    let mut tiles_list = Vec::new();
+    let mut final_tiles_map: HashMap<(String, i32, i32), Vec<XaeroLayer>> =
+        HashMap::with_capacity(tiles_map.len());
+    let mut tiles_list = Vec::with_capacity(tiles_map.len());
     for ((dim, rx, rz), src_dict) in tiles_map {
         let layers: Vec<XaeroLayer> = src_dict.into_values().collect();
         tiles_list.push(XaeroTileSummary {
@@ -1016,7 +1062,7 @@ pub fn scan_xaero_maps(state: &AppState, paths: &[PathBuf]) -> Option<XaeroWorld
         .into_values()
         .map(|s| {
             let mut dims: Vec<String> = s.dimensions.into_iter().collect();
-            dims.sort();
+            dims.sort_unstable();
             XaeroSource {
                 id: s.id,
                 name: s.name,
@@ -1027,11 +1073,11 @@ pub fn scan_xaero_maps(state: &AppState, paths: &[PathBuf]) -> Option<XaeroWorld
             }
         })
         .collect();
-    sources_list.sort_by(|a, b| a.name.cmp(&b.name));
+    sources_list.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     let enabled_ids: HashSet<String> = sources_list.iter().map(|s| s.id.clone()).collect();
 
-    let mut dims = HashMap::new();
+    let mut dims = HashMap::with_capacity(3);
     dims.insert(
         "overworld".to_string(),
         final_tiles_map.keys().filter(|(d, _, _)| d == "overworld").count(),
@@ -1105,18 +1151,26 @@ pub fn export_xaero_png(
     }
     let bounds = xaero_bounds(&coords);
     let tile_size = 512u32;
+
+    // Render and decode all combined Xaero tiles in parallel
+    let decoded: Vec<(i32, i32, RgbaImage)> = coords
+        .par_iter()
+        .filter_map(|c| {
+            let tile_path =
+                render_combined_xaero_tile(state, dimension, c.rx, c.rz, "combined", true).ok()?;
+            let tile = image::open(&tile_path).ok()?.to_rgba8();
+            Some((c.rx, c.rz, tile))
+        })
+        .collect();
+
     let width = ((bounds.max_rx - bounds.min_rx + 1) as u32) * tile_size;
     let height = ((bounds.max_rz - bounds.min_rz + 1) as u32) * tile_size;
     let mut img = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 0]));
 
-    for c in coords {
-        if let Ok(tile_path) = render_combined_xaero_tile(state, dimension, c.rx, c.rz, "combined", true) {
-            if let Ok(tile) = image::open(&tile_path) {
-                let x = ((c.rx - bounds.min_rx) as u32) * tile_size;
-                let z = ((c.rz - bounds.min_rz) as u32) * tile_size;
-                alpha_composite_at(&mut img, &tile.to_rgba8(), x, z);
-            }
-        }
+    for (rx, rz, tile) in decoded {
+        let x = ((rx - bounds.min_rx) as u32) * tile_size;
+        let z = ((rz - bounds.min_rz) as u32) * tile_size;
+        alpha_composite_at(&mut img, &tile, x, z);
     }
 
     let final_img = if scale > 1 {
@@ -1161,7 +1215,7 @@ pub fn export_merged_xaero_zip(state: &AppState) -> Result<(Vec<u8>, String), St
                 if active.is_empty() {
                     continue;
                 }
-                active.sort_by(|a, b| {
+                active.sort_unstable_by(|a, b| {
                     a.mtime
                         .partial_cmp(&b.mtime)
                         .unwrap_or(std::cmp::Ordering::Equal)

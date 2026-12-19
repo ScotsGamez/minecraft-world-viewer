@@ -1,17 +1,17 @@
-//! Shared application state, synchronization primitives, and path/hashing helpers.
+//! Shared application state, synchronization primitives, fast PNG/compositing, and bounded tile cache.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::UNIX_EPOCH;
 
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ColorType, ImageEncoder, RgbaImage};
+use image::RgbaImage;
 use serde::Serialize;
 use sha1::{Digest, Sha1};
 
 pub const CACHE_VERSION: &str = "v9";
+const MEM_TILE_CACHE_CAPACITY: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorldSourceKind {
@@ -78,6 +78,40 @@ pub struct WorldState {
     pub xaero_enabled_sources: HashSet<String>,
 }
 
+#[derive(Default)]
+struct TileMemCache {
+    map: HashMap<PathBuf, (u128, Arc<Vec<u8>>)>,
+    order: VecDeque<PathBuf>,
+}
+
+impl TileMemCache {
+    fn get(&self, path: &Path, mtime_ns: u128) -> Option<Arc<Vec<u8>>> {
+        let (cached_mtime, bytes) = self.map.get(path)?;
+        if *cached_mtime == mtime_ns {
+            Some(Arc::clone(bytes))
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, path: PathBuf, mtime_ns: u128, bytes: Arc<Vec<u8>>) {
+        if !self.map.contains_key(&path) {
+            if self.order.len() >= MEM_TILE_CACHE_CAPACITY {
+                if let Some(evicted) = self.order.pop_front() {
+                    self.map.remove(&evicted);
+                }
+            }
+            self.order.push_back(path.clone());
+        }
+        self.map.insert(path, (mtime_ns, bytes));
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
+
 pub struct AppState {
     pub app_dir: PathBuf,
     pub static_dir: PathBuf,
@@ -85,6 +119,7 @@ pub struct AppState {
     pub render_workers: usize,
     pub world: RwLock<WorldState>,
     pub tile_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    tile_mem_cache: RwLock<TileMemCache>,
     pub active_prefetches: Mutex<HashSet<String>>,
     pub restarting: AtomicBool,
     pub shutdown_requested: AtomicBool,
@@ -101,6 +136,7 @@ impl AppState {
             render_workers,
             world: RwLock::new(WorldState::default()),
             tile_locks: Mutex::new(HashMap::new()),
+            tile_mem_cache: RwLock::new(TileMemCache::default()),
             active_prefetches: Mutex::new(HashSet::new()),
             restarting: AtomicBool::new(false),
             shutdown_requested: AtomicBool::new(false),
@@ -116,8 +152,30 @@ impl AppState {
     }
 
     pub fn clear_tile_locks(&self) {
-        let mut guard = self.tile_locks.lock().expect("tile_locks poisoned");
-        guard.clear();
+        self.tile_locks.lock().expect("tile_locks poisoned").clear();
+        self.tile_mem_cache
+            .write()
+            .expect("tile_mem_cache poisoned")
+            .clear();
+    }
+
+    /// Reads a cached tile PNG from RAM if fresh, otherwise loads from disk and caches in RAM.
+    pub fn read_tile_cached(&self, path: &Path) -> Result<Arc<Vec<u8>>, String> {
+        let mtime_ns = file_mtime_nanos(path);
+        if mtime_ns != 0 {
+            let guard = self.tile_mem_cache.read().expect("tile_mem_cache poisoned");
+            if let Some(hit) = guard.get(path, mtime_ns) {
+                return Ok(hit);
+            }
+        }
+        let bytes = Arc::new(
+            std::fs::read(path).map_err(|e| format!("Failed to read tile {}: {e}", path.display()))?,
+        );
+        if mtime_ns != 0 {
+            let mut guard = self.tile_mem_cache.write().expect("tile_mem_cache poisoned");
+            guard.insert(path.to_path_buf(), mtime_ns, Arc::clone(&bytes));
+        }
+        Ok(bytes)
     }
 }
 
@@ -161,6 +219,7 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+#[inline]
 pub fn file_mtime_secs(path: &Path) -> f64 {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
@@ -170,6 +229,7 @@ pub fn file_mtime_secs(path: &Path) -> f64 {
         .unwrap_or(0.0)
 }
 
+#[inline]
 pub fn file_mtime_nanos(path: &Path) -> u128 {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
@@ -179,51 +239,71 @@ pub fn file_mtime_nanos(path: &Path) -> u128 {
         .unwrap_or(0)
 }
 
+/// Fast LZ77-compressed PNG encoder with Sub scanline filtering (small files + fast encoding).
 pub fn encode_png_fast(img: &RgbaImage) -> Result<Vec<u8>, String> {
-    let mut buf = Vec::new();
-    let encoder = PngEncoder::new_with_quality(&mut buf, CompressionType::Default, FilterType::Sub);
-    encoder
-        .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgba8.into())
-        .map_err(|e| format!("Failed to encode PNG: {e}"))?;
+    let mut buf = Vec::with_capacity((img.width() * img.height()) as usize / 8 + 1024);
+    {
+        let mut encoder = png::Encoder::new(&mut buf, img.width(), img.height());
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Balanced);
+        encoder.set_filter(png::Filter::Sub);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("Failed to write PNG header: {e}"))?;
+        writer
+            .write_image_data(img.as_raw())
+            .map_err(|e| format!("Failed to encode PNG data: {e}"))?;
+    }
     Ok(buf)
 }
 
+/// Fast flat-slice integer Porter-Duff Source-Over alpha compositing.
 pub fn alpha_composite_at(dst: &mut RgbaImage, src: &RgbaImage, ox: u32, oz: u32) {
-    let dst_w = dst.width();
-    let dst_h = dst.height();
-    let src_w = src.width();
-    let src_h = src.height();
-    for sy in 0..src_h {
-        let dy = oz + sy;
-        if dy >= dst_h {
-            break;
-        }
-        for sx in 0..src_w {
-            let dx = ox + sx;
-            if dx >= dst_w {
-                break;
-            }
-            let sp = src.get_pixel(sx, sy).0;
-            let sa = sp[3] as f64 / 255.0;
-            if sp[3] == 0 {
+    let dst_w = dst.width() as usize;
+    let dst_h = dst.height() as usize;
+    let src_w = src.width() as usize;
+    let src_h = src.height() as usize;
+    let ox = ox as usize;
+    let oz = oz as usize;
+
+    if ox >= dst_w || oz >= dst_h {
+        return;
+    }
+    let copy_w = src_w.min(dst_w - ox);
+    let copy_h = src_h.min(dst_h - oz);
+    let dst_stride = dst_w * 4;
+    let src_stride = src_w * 4;
+
+    let dst_raw = dst.as_mut();
+    let src_raw = src.as_raw();
+
+    for sy in 0..copy_h {
+        let s_row = &src_raw[sy * src_stride..sy * src_stride + copy_w * 4];
+        let d_off = (oz + sy) * dst_stride + ox * 4;
+        let d_row = &mut dst_raw[d_off..d_off + copy_w * 4];
+
+        for (dp, sp) in d_row.chunks_exact_mut(4).zip(s_row.chunks_exact(4)) {
+            let sa = sp[3] as u32;
+            if sa == 0 {
                 continue;
             }
-            let dp = dst.get_pixel(dx, dy).0;
-            if sp[3] == 255 || dp[3] == 0 {
-                dst.put_pixel(dx, dy, image::Rgba(sp));
+            let da = dp[3] as u32;
+            if sa == 255 || da == 0 {
+                dp.copy_from_slice(sp);
                 continue;
             }
-            let da = dp[3] as f64 / 255.0;
-            let out_a = sa + da * (1.0 - sa);
-            if out_a <= 0.0 {
+            let inv_sa = 255 - sa;
+            let da_inv = da * inv_sa;
+            let out_a_255 = sa * 255 + da_inv;
+            if out_a_255 == 0 {
                 continue;
             }
-            let inv = da * (1.0 - sa);
-            let r = ((sp[0] as f64 * sa + dp[0] as f64 * inv) / out_a).round().clamp(0.0, 255.0) as u8;
-            let g = ((sp[1] as f64 * sa + dp[1] as f64 * inv) / out_a).round().clamp(0.0, 255.0) as u8;
-            let b = ((sp[2] as f64 * sa + dp[2] as f64 * inv) / out_a).round().clamp(0.0, 255.0) as u8;
-            let a = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-            dst.put_pixel(dx, dy, image::Rgba([r, g, b, a]));
+            let half = out_a_255 / 2;
+            dp[0] = (((sp[0] as u32 * sa * 255) + (dp[0] as u32 * da_inv) + half) / out_a_255) as u8;
+            dp[1] = (((sp[1] as u32 * sa * 255) + (dp[1] as u32 * da_inv) + half) / out_a_255) as u8;
+            dp[2] = (((sp[2] as u32 * sa * 255) + (dp[2] as u32 * da_inv) + half) / out_a_255) as u8;
+            dp[3] = ((out_a_255 + 127) / 255) as u8;
         }
     }
 }
@@ -245,7 +325,6 @@ pub fn atomic_write_bytes(target: &Path, data: &[u8]) -> Result<(), String> {
     std::fs::write(&tmp, data)
         .map_err(|e| format!("Failed to write temp file {}: {e}", tmp.display()))?;
     if let Err(e) = std::fs::rename(&tmp, target) {
-        // On Windows, rename fails if target already exists; remove then rename.
         if target.exists() {
             let _ = std::fs::remove_file(target);
             std::fs::rename(&tmp, target)

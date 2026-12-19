@@ -609,10 +609,10 @@ fn handle_tile(req: Request, state: &AppState, qs: &HashMap<String, String>) {
         return;
     };
 
-    let data = match std::fs::read(&tile_path) {
-        Ok(b) => b,
+    let data = match state.read_tile_cached(&tile_path) {
+        Ok(b) => (*b).clone(),
         Err(e) => {
-            respond_json(req, 500, json!({ "error": format!("Failed to read tile: {e}") }));
+            respond_json(req, 500, json!({ "error": e }));
             return;
         }
     };

@@ -10,7 +10,7 @@ mod xaero;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
@@ -148,14 +148,42 @@ fn main() {
         });
     }
 
+    // Fixed bounded HTTP worker pool avoids spawning a new OS thread per tile request
+    let http_workers = (state.render_workers * 2).clamp(8, 32);
+    let (tx, rx) = mpsc::channel::<tiny_http::Request>();
+    let rx = Arc::new(Mutex::new(rx));
+    let mut handles = Vec::with_capacity(http_workers);
+    for i in 0..http_workers {
+        let rx_worker = Arc::clone(&rx);
+        let st = Arc::clone(&state);
+        let srv = Arc::clone(&server);
+        if let Ok(h) = std::thread::Builder::new()
+            .name(format!("http-worker-{i}"))
+            .spawn(move || loop {
+                let req = {
+                    let guard = rx_worker.lock().expect("http queue poisoned");
+                    guard.recv()
+                };
+                match req {
+                    Ok(request) => handle_request(request, Arc::clone(&st), Arc::clone(&srv)),
+                    Err(_) => break,
+                }
+            })
+        {
+            handles.push(h);
+        }
+    }
+
     for request in server.incoming_requests() {
         if state.shutdown_requested.load(Ordering::SeqCst) {
             break;
         }
-        let st = Arc::clone(&state);
-        let srv = Arc::clone(&server);
-        std::thread::spawn(move || {
-            handle_request(request, st, srv);
-        });
+        if tx.send(request).is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    for h in handles {
+        let _ = h.join();
     }
 }
